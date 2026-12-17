@@ -135,8 +135,23 @@ public class LogTideMiddleware
 
             Safe(() =>
             {
-                span?.RecordException(ex);
-                if (activity != null) RecordActivityException(activity, ex);
+                // A client that went away or sent a bad request is not a server error
+                var aborted = ex is OperationCanceledException && context.RequestAborted.IsCancellationRequested;
+                var code = aborted ? 499 : (ex as BadHttpRequestException)?.StatusCode ?? 500;
+                var failed = code >= 500;
+
+                if (span != null)
+                {
+                    span.RecordException(ex);
+                    span.SetAttribute("http.status_code", code);
+                    if (aborted) span.SetAttribute("http.request.aborted", true);
+                    if (!failed)
+                    {
+                        span.SetStatus(SpanStatus.Ok, null);
+                        spanStatus = SpanStatus.Ok;
+                    }
+                }
+                if (activity != null) RecordActivityException(activity, ex, failed);
             });
 
             if (_options.LogErrors)
@@ -247,7 +262,7 @@ public class LogTideMiddleware
         span.SetAttribute("http.route", route);
     }
 
-    private static void RecordActivityException(Activity activity, Exception ex)
+    private static void RecordActivityException(Activity activity, Exception ex, bool failed)
     {
         if (activity.Events.Any(e => e.Name == "exception")) return;
         activity.AddEvent(new ActivityEvent("exception", tags: new ActivityTagsCollection
@@ -256,7 +271,7 @@ public class LogTideMiddleware
             ["exception.message"] = ex.Message,
             ["exception.stacktrace"] = ex.ToString()
         }));
-        activity.SetStatus(ActivityStatusCode.Error, ex.Message);
+        if (failed) activity.SetStatus(ActivityStatusCode.Error, ex.Message);
     }
 
     // Legacy X-Trace-Id is honoured when it is (or is a dashed form of) a 128-bit hex id

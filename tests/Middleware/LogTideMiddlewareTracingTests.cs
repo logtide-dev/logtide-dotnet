@@ -171,6 +171,41 @@ public class LogTideMiddlewareTracingTests
     }
 
     [Fact]
+    public async Task EscapingExceptionReportsStatus500()
+    {
+        var (client, fake) = CreateClient();
+        var spans = await Run(client, fake, Ctx("GET", "/boom", route: "boom"),
+            _ => throw new InvalidOperationException("kaput"), throws: true);
+        Assert.Equal(500, spans[0].Attributes["http.status_code"]);
+    }
+
+    [Fact]
+    public async Task BadRequestExceptionIsNotASpanError()
+    {
+        var (client, fake) = CreateClient();
+        var spans = await Run(client, fake, Ctx("POST", "/a", route: "a"),
+            _ => throw new BadHttpRequestException("bad body", 400), throws: true);
+
+        Assert.Equal(SpanStatus.Ok, spans[0].Status);
+        Assert.Null(spans[0].StatusMessage);
+        Assert.Equal(400, spans[0].Attributes["http.status_code"]);
+        Assert.Single(spans[0].Events, e => e.Name == "exception");
+    }
+
+    [Fact]
+    public async Task ClientAbortIsNotASpanError()
+    {
+        var (client, fake) = CreateClient();
+        var ctx = Ctx("GET", "/slow", route: "slow");
+        ctx.RequestAborted = new CancellationToken(canceled: true);
+        var spans = await Run(client, fake, ctx, _ => throw new OperationCanceledException(), throws: true);
+
+        Assert.Equal(SpanStatus.Ok, spans[0].Status);
+        Assert.Equal(true, spans[0].Attributes["http.request.aborted"]);
+        Assert.Equal(499, spans[0].Attributes["http.status_code"]);
+    }
+
+    [Fact]
     public async Task Http5xxIsAnErrorAndOtherStatusesAreUnchanged()
     {
         var (client, fake) = CreateClient();
