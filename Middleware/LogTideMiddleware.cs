@@ -4,6 +4,7 @@ using LogTide.SDK.Enums;
 using LogTide.SDK.Models;
 using LogTide.SDK.Tracing;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
 
 namespace LogTide.SDK.Middleware;
 
@@ -79,19 +80,33 @@ public class LogTideMiddleware
             return;
         }
 
-        // Parse or generate trace ID
-        var traceId = GetOrGenerateTraceId(context);
+        // With the OpenTelemetry preset the request Activity is the server span
+        var activity = OpenTelemetryBridge.Enabled ? CurrentW3CActivity() : null;
+        var inbound = ParseInbound(context);
+
+        var traceId = activity != null ? activity.TraceId.ToHexString() : inbound.TraceId ?? GetLegacyOrNewTraceId(context);
         using var scope = LogTideScope.Create(traceId);
 
-        // Start request span
-        var span = _client.StartSpan($"{context.Request.Method} {context.Request.Path}");
+        var span = activity == null ? StartServerSpan(context, inbound) : null;
         var spanStatus = SpanStatus.Ok;
 
-        // Emit traceparent response header
+        // Emit traceparent response header with the id of the active span and the true sampled flag
         context.Response.OnStarting(() =>
         {
-            context.Response.Headers[W3CTraceContext.HeaderName] =
-                W3CTraceContext.Create(scope.TraceId, span.SpanId);
+            try
+            {
+                if (span != null)
+                    context.Response.Headers[W3CTraceContext.HeaderName] =
+                        W3CTraceContext.Create(span.TraceId, span.SpanId, span.Sampled);
+                else if (activity != null)
+                    context.Response.Headers[W3CTraceContext.HeaderName] =
+                        W3CTraceContext.Create(activity.TraceId.ToHexString(), activity.SpanId.ToHexString(),
+                            activity.Recorded);
+            }
+            catch
+            {
+                // telemetry never breaks the host
+            }
             return Task.CompletedTask;
         });
 
@@ -105,8 +120,10 @@ public class LogTideMiddleware
             await _next(context);
             stopwatch.Stop();
 
-            span.SetAttribute("http.status_code", context.Response.StatusCode);
-            spanStatus = context.Response.StatusCode >= 500 ? SpanStatus.Error : SpanStatus.Ok;
+            var code = context.Response.StatusCode;
+            Safe(() => span?.SetAttribute("http.status_code", code));
+            spanStatus = code >= 500 ? SpanStatus.Error : SpanStatus.Ok;
+            if (code >= 500) Safe(() => span?.SetStatus(SpanStatus.Error, $"HTTP {code}"));
 
             if (_options.LogResponses)
                 LogResponse(context, stopwatch.ElapsedMilliseconds);
@@ -116,10 +133,10 @@ public class LogTideMiddleware
             stopwatch.Stop();
             spanStatus = SpanStatus.Error;
 
-            span.AddEvent("exception", new Dictionary<string, object?>
+            Safe(() =>
             {
-                ["message"] = ex.Message,
-                ["type"] = ex.GetType().FullName
+                span?.RecordException(ex);
+                if (activity != null) RecordActivityException(activity, ex);
             });
 
             if (_options.LogErrors)
@@ -129,7 +146,11 @@ public class LogTideMiddleware
         }
         finally
         {
-            _client.FinishSpan(span, spanStatus);
+            if (span != null)
+            {
+                Safe(() => NameFromRoute(context, span));
+                _client.FinishSpan(span, spanStatus);
+            }
         }
     }
 
@@ -147,20 +168,104 @@ public class LogTideMiddleware
         return _options.SkipPaths.Contains(path);
     }
 
-    private static string GetOrGenerateTraceId(HttpContext context)
+    private static void Safe(Action action)
     {
-        // Try W3C traceparent first
-        if (context.Request.Headers.TryGetValue(W3CTraceContext.HeaderName, out var traceparent))
+        try { action(); }
+        catch { /* telemetry never breaks the host */ }
+    }
+
+    private static Activity? CurrentW3CActivity()
+    {
+        var a = Activity.Current;
+        return a != null && a.IdFormat == ActivityIdFormat.W3C && a.TraceId != default ? a : null;
+    }
+
+    private readonly record struct Inbound(string? TraceId, string? ParentSpanId, bool? Sampled, string? TraceState);
+
+    private static Inbound ParseInbound(HttpContext context)
+    {
+        try
         {
-            var parsed = W3CTraceContext.Parse(traceparent!);
-            if (parsed.HasValue) return parsed.Value.TraceId;
+            if (context.Request.Headers.TryGetValue(W3CTraceContext.HeaderName, out var traceparent))
+            {
+                var parsed = W3CTraceContext.Parse(traceparent.ToString());
+                if (parsed.HasValue)
+                {
+                    var sampled = W3CTraceContext.IsSampled(traceparent.ToString());
+                    var tracestate = context.Request.Headers["tracestate"].ToString();
+                    return new Inbound(parsed.Value.TraceId, parsed.Value.SpanId, sampled,
+                        string.IsNullOrWhiteSpace(tracestate) ? null : tracestate);
+                }
+            }
+        }
+        catch
+        {
+            // a malformed header is treated as absent
+        }
+        return default;
+    }
+
+    private Span? StartServerSpan(HttpContext context, Inbound inbound)
+    {
+        try
+        {
+            var method = context.Request.Method;
+            var span = _client.StartSpan(method, new SpanOptions
+            {
+                Kind = SpanKind.Server,
+                ParentSpanId = inbound.ParentSpanId,
+                Sampled = inbound.Sampled,
+                TraceState = inbound.TraceState,
+                Attributes = new Dictionary<string, object?>
+                {
+                    ["http.method"] = method,
+                    ["http.target"] = context.Request.Path.Value
+                }
+            });
+            return span;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // The route is only known once routing ran, so the span is named at the end.
+    // Without a route the name is the bare method: the raw path has unbounded cardinality.
+    private static void NameFromRoute(HttpContext context, Span span)
+    {
+        var method = context.Request.Method;
+        var template = (context.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText;
+        if (template == null)
+        {
+            span.Name = method;
+            return;
         }
 
-        // Fallback to X-Trace-Id
-        if (context.Request.Headers.TryGetValue("X-Trace-Id", out var legacyTraceId)
-            && !string.IsNullOrEmpty(legacyTraceId))
+        var route = (context.Request.PathBase.Value ?? "").TrimEnd('/') + "/" + template.TrimStart('/');
+        span.Name = $"{method} {route}";
+        span.SetAttribute("http.route", route);
+    }
+
+    private static void RecordActivityException(Activity activity, Exception ex)
+    {
+        if (activity.Events.Any(e => e.Name == "exception")) return;
+        activity.AddEvent(new ActivityEvent("exception", tags: new ActivityTagsCollection
         {
-            return legacyTraceId!;
+            ["exception.type"] = ex.GetType().FullName ?? ex.GetType().Name,
+            ["exception.message"] = ex.Message,
+            ["exception.stacktrace"] = ex.ToString()
+        }));
+        activity.SetStatus(ActivityStatusCode.Error, ex.Message);
+    }
+
+    // Legacy X-Trace-Id is honoured when it is (or is a dashed form of) a 128-bit hex id
+    private static string GetLegacyOrNewTraceId(HttpContext context)
+    {
+        if (context.Request.Headers.TryGetValue("X-Trace-Id", out var legacy) && !string.IsNullOrEmpty(legacy))
+        {
+            var id = legacy.ToString().Replace("-", "").ToLowerInvariant();
+            if (W3CTraceContext.IsValidTraceId(id)) return id;
         }
 
         return W3CTraceContext.GenerateTraceId();
