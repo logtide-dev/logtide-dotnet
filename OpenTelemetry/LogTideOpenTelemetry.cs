@@ -67,7 +67,17 @@ public static class LogTideOpenTelemetry
         builder.SetResourceBuilder(resource);
         builder.SetSampler(new LogTideSampler(options.TracesSampleRate));
         if (options.InstrumentAspNetCore) builder.AddAspNetCoreInstrumentation();
-        if (options.InstrumentHttpClient) builder.AddHttpClientInstrumentation();
+        if (options.InstrumentHttpClient)
+        {
+            // the SDK's own calls to LogTide (log ingest, queries) are not traced
+            var logtideHost = new Uri(apiUrl);
+            builder.AddHttpClientInstrumentation(o => o.FilterHttpRequestMessage = request =>
+            {
+                var uri = request.RequestUri;
+                return uri == null || !uri.IsAbsoluteUri
+                    || !string.Equals(uri.Authority, logtideHost.Authority, StringComparison.OrdinalIgnoreCase);
+            });
+        }
         if (options.Sources.Count > 0) builder.AddSource(options.Sources.ToArray());
 
         builder.AddOtlpExporter(o =>
