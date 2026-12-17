@@ -5,7 +5,7 @@ using LogTide.SDK.Tracing;
 
 namespace LogTide.SDK.Tests.Tracing;
 
-/// <summary>Outbound traceparent injection (conformance C25, spec 005 §2).</summary>
+/// <summary>Outbound traceparent injection.</summary>
 public class TraceparentHandlerTests
 {
     private sealed class CapturingHandler : HttpMessageHandler

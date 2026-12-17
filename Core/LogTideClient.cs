@@ -95,7 +95,7 @@ public sealed class LogTideClient : ILogTideClient
         foreach (var kvp in _options.GlobalMetadata)
             entry.Metadata.TryAdd(kvp.Key, kvp.Value);
 
-        // Stamp SDK identity (spec 003 §3); caller-provided value wins
+        // Stamp SDK identity; caller-provided value wins
         entry.Metadata.TryAdd("sdk", SdkIdentity);
 
         // BeforeSend hook: may mutate or drop the entry. A buggy hook must
@@ -114,7 +114,7 @@ public sealed class LogTideClient : ILogTideClient
             entry = result;
         }
 
-        // Sampling (applied after BeforeSend, spec 005 §5)
+        // Sampling (applied after BeforeSend)
         if (_options.SampleRate < 1.0 && Random.Shared.NextDouble() > _options.SampleRate)
             return;
 
