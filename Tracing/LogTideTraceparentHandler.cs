@@ -4,32 +4,40 @@ namespace LogTide.SDK.Tracing;
 
 /// <summary>
 /// DelegatingHandler that injects the W3C traceparent header on outbound
-/// requests, propagating the current trace context to downstream services
-/// (spec 005 §2, conformance C25):
+/// requests, propagating the active span to downstream services:
 /// <code>
 /// var http = new HttpClient(new LogTideTraceparentHandler
 /// {
 ///     InnerHandler = new HttpClientHandler()
 /// });
 /// </code>
-/// Requests with no active <see cref="LogTideScope"/>, or with a traceparent
-/// header already set, pass through untouched. A scope without a span id
-/// gets a fresh one for this hop.
+/// The header carries the id of the active span and its sampled flag; the
+/// trace's tracestate is sent along. Requests with no active span, or with a
+/// traceparent header already set, pass through untouched (an id nobody
+/// exports would only break the trace on the other side).
 /// </summary>
 public sealed class LogTideTraceparentHandler : DelegatingHandler
 {
     protected override Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        if (!request.Headers.Contains("traceparent"))
+        try
         {
-            var scope = LogTideScope.Current;
-            if (scope != null)
+            if (!request.Headers.Contains("traceparent"))
             {
-                var spanId = scope.SpanId ?? W3CTraceContext.GenerateSpanId();
-                request.Headers.TryAddWithoutValidation(
-                    "traceparent", W3CTraceContext.Create(scope.TraceId, spanId));
+                var scope = LogTideScope.Current;
+                if (scope?.SpanId != null)
+                {
+                    request.Headers.TryAddWithoutValidation(
+                        "traceparent", W3CTraceContext.Create(scope.TraceId, scope.SpanId, scope.Sampled));
+                    if (!string.IsNullOrEmpty(scope.TraceState) && !request.Headers.Contains("tracestate"))
+                        request.Headers.TryAddWithoutValidation("tracestate", scope.TraceState);
+                }
             }
+        }
+        catch
+        {
+            // telemetry never breaks the host
         }
 
         return base.SendAsync(request, cancellationToken);

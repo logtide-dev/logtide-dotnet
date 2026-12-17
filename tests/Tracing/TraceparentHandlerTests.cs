@@ -1,5 +1,6 @@
 using Xunit;
 using LogTide.SDK.Core;
+using LogTide.SDK.Models;
 using LogTide.SDK.Tracing;
 
 namespace LogTide.SDK.Tests.Tracing;
@@ -10,6 +11,7 @@ public class TraceparentHandlerTests
     private sealed class CapturingHandler : HttpMessageHandler
     {
         public string? Traceparent;
+        public string? Tracestate;
 
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken ct)
@@ -17,6 +19,7 @@ public class TraceparentHandlerTests
             Traceparent = request.Headers.TryGetValues("traceparent", out var values)
                 ? string.Join(",", values)
                 : null;
+            Tracestate = request.Headers.TryGetValues("tracestate", out var ts) ? string.Join(",", ts) : null;
             return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK));
         }
     }
@@ -41,17 +44,30 @@ public class TraceparentHandlerTests
     }
 
     [Fact]
-    public async Task GeneratesSpanIdWhenScopeHasNone()
+    public async Task DoesNotMintAParentIdNobodyExports()
     {
         var (client, inner) = Create();
         using var scope = LogTideScope.Create("4bf92f3577b34da6a3ce929d0e0e4736");
 
         await client.GetAsync("http://localhost:1/x");
 
-        Assert.NotNull(inner.Traceparent);
-        Assert.StartsWith("00-4bf92f3577b34da6a3ce929d0e0e4736-", inner.Traceparent);
-        var parts = inner.Traceparent!.Split('-');
-        Assert.Equal(16, parts[2].Length);
+        Assert.Null(inner.Traceparent);
+    }
+
+    [Fact]
+    public async Task UsesTheActiveSpanIdAndItsSampledFlagAndTraceState()
+    {
+        var (client, inner) = Create();
+        using var scope = LogTideScope.Create("4bf92f3577b34da6a3ce929d0e0e4736");
+        var opts = new ClientOptions { ApiUrl = "http://localhost", ApiKey = "k", FlushIntervalMs = 60000 };
+        var fake = new LogTide.SDK.Tests.Helpers.FakeTransport();
+        var sdk = new LogTideClient(opts, fake, fake);
+        var span = sdk.StartSpan("in", new SpanOptions { Sampled = false, TraceState = "vendor=x" });
+
+        await client.GetAsync("http://localhost:1/x");
+
+        Assert.Equal($"00-4bf92f3577b34da6a3ce929d0e0e4736-{span.SpanId}-00", inner.Traceparent);
+        Assert.Equal("vendor=x", inner.Tracestate);
     }
 
     [Fact]

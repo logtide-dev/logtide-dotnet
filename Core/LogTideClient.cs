@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using LogTide.SDK.Breadcrumbs;
 using LogTide.SDK.Enums;
@@ -34,7 +35,7 @@ public sealed class LogTideClient : ILogTideClient
         httpClient.DefaultRequestHeaders.TryAddWithoutValidation("X-API-Key", opts.ApiKey);
         return new LogTideClient(opts,
             new LogTideHttpTransport(httpClient),
-            new OtlpHttpTransport(httpClient, opts.ServiceName),
+            new OtlpHttpTransport(httpClient, opts),
             httpClient,
             ownsHttpClient: true);
     }
@@ -49,7 +50,7 @@ public sealed class LogTideClient : ILogTideClient
         _options.Resolve();
         _transport = new BatchTransport(
             new LogTideHttpTransport(httpClient),
-            new OtlpHttpTransport(httpClient, options.ServiceName),
+            new OtlpHttpTransport(httpClient, options),
             options);
         _queryHttpClient = httpClient;
         _ownsHttpClient = false; // factory manages lifetime
@@ -78,10 +79,11 @@ public sealed class LogTideClient : ILogTideClient
     {
         if (Volatile.Read(ref _disposed) == 1) return;
         var scope = LogTideScope.Current;
+        var (activeTraceId, activeSpanId) = ActiveContext(scope);
         if (string.IsNullOrEmpty(entry.TraceId))
-            entry.TraceId = scope?.TraceId ?? (_options.AutoTraceId ? W3CTraceContext.GenerateTraceId() : null);
+            entry.TraceId = activeTraceId ?? scope?.TraceId ?? (_options.AutoTraceId ? W3CTraceContext.GenerateTraceId() : null);
         if (string.IsNullOrEmpty(entry.SpanId))
-            entry.SpanId = scope?.SpanId;
+            entry.SpanId = activeSpanId ?? scope?.SpanId;
         if (string.IsNullOrEmpty(entry.SessionId))
             entry.SessionId = scope?.SessionId;
 
@@ -119,6 +121,23 @@ public sealed class LogTideClient : ILogTideClient
         _transport.Enqueue(entry);
     }
 
+    // With no SDK span active, an OpenTelemetry Activity is the active span.
+    private static (string? TraceId, string? SpanId) ActiveContext(LogTideScope? scope)
+    {
+        try
+        {
+            if (scope?.ActiveSpan != null) return (scope.ActiveSpan.TraceId, scope.ActiveSpan.SpanId);
+            var activity = Activity.Current;
+            if (activity != null && activity.IdFormat == ActivityIdFormat.W3C && activity.TraceId != default)
+                return (activity.TraceId.ToHexString(), activity.SpanId.ToHexString());
+        }
+        catch
+        {
+            // correlation is best effort
+        }
+        return (null, null);
+    }
+
     public void Debug(string service, string message, Dictionary<string, object?>? metadata = null)
         => Log(new LogEntry { Service = service, Level = LogLevel.Debug, Message = message, Metadata = metadata ?? new() });
     public void Info(string service, string message, Dictionary<string, object?>? metadata = null)
@@ -137,17 +156,112 @@ public sealed class LogTideClient : ILogTideClient
     public Task FlushAsync(CancellationToken cancellationToken = default) => _transport.FlushAsync(cancellationToken);
 
     public Span StartSpan(string name, string? parentSpanId = null)
+        => StartSpan(name, new SpanOptions { ParentSpanId = parentSpanId });
+
+    public Span StartSpan(string name, SpanOptions options)
     {
-        var traceId = LogTideScope.Current?.TraceId ?? W3CTraceContext.GenerateTraceId();
+        try { return StartSpanCore(name, options ?? new SpanOptions()); }
+        catch (Exception ex)
+        {
+            // telemetry never breaks the host: hand back a detached span that is never exported
+            if (_options.Debug) Console.WriteLine($"[LogTide] StartSpan failed: {ex.Message}");
+            return new Span(W3CTraceContext.GenerateSpanId(), W3CTraceContext.GenerateTraceId(), null, name)
+            {
+                Sampled = false
+            };
+        }
+    }
+
+    private Span StartSpanCore(string name, SpanOptions options)
+    {
+        var scope = LogTideScope.Current;
+        var ownsScope = false;
+        if (scope == null || (options.TraceId != null && options.TraceId != scope.TraceId))
+        {
+            // a unit of work with no ambient context (queue job, command) gets its own trace
+            scope = LogTideScope.Create(options.TraceId);
+            ownsScope = true;
+        }
+
+        var traceId = scope.TraceId;
+        var previous = scope.ActiveSpan;
+        var parentSpanId = options.ParentSpanId ?? scope.SpanId;
+
+        bool sampled;
+        string? traceState;
+        if (options.Sampled.HasValue)
+        {
+            sampled = options.Sampled.Value;
+            traceState = options.TraceState;
+        }
+        else if (previous != null)
+        {
+            sampled = previous.Sampled;
+            traceState = options.TraceState ?? previous.TraceState;
+        }
+        else if (options.ParentSpanId != null || scope.SpanId != null)
+        {
+            sampled = true;
+            traceState = options.TraceState;
+        }
+        else
+        {
+            sampled = TraceSampling.ShouldSample(traceId, _options.TracesSampleRate, out var th);
+            traceState = options.TraceState ?? th;
+        }
+
         var span = _spanManager.StartSpan(name, traceId, parentSpanId);
-        if (LogTideScope.Current != null) LogTideScope.Current.SpanId = span.SpanId;
+        span.Kind = options.Kind;
+        span.Sampled = sampled;
+        span.TraceState = traceState;
+        span.Scope = scope;
+        span.OwnsScope = ownsScope;
+        span.Previous = previous;
+        span.PreviousSpanId = previous == null ? scope.SpanId : null;
+        if (options.Attributes != null)
+            foreach (var kv in options.Attributes) span.SetAttribute(kv.Key, kv.Value);
+        if (options.Links != null)
+            foreach (var link in options.Links)
+                if (link != null) span.AddLink(link.TraceId, link.SpanId, link.Attributes);
+
+        scope.SetActive(span);
         return span;
     }
 
     public void FinishSpan(Span span, SpanStatus status = SpanStatus.Ok)
     {
-        if (_spanManager.TryFinishSpan(span.SpanId, status, out var finished) && finished != null)
-            _transport.EnqueueSpan(finished);
+        if (span == null) return;
+        try
+        {
+            if (!_spanManager.TryFinishSpan(span.SpanId, status, out var finished) || finished == null) return;
+            Deactivate(finished);
+            if (finished.Sampled) _transport.EnqueueSpan(finished);
+        }
+        catch (Exception ex)
+        {
+            if (_options.Debug) Console.WriteLine($"[LogTide] FinishSpan failed: {ex.Message}");
+        }
+    }
+
+    // Finishing a span makes the previous unfinished span active again.
+    private static void Deactivate(Span span)
+    {
+        var scope = span.Scope;
+        if (scope == null) return;
+        try
+        {
+            if (ReferenceEquals(scope.ActiveSpan, span))
+            {
+                var p = span.Previous;
+                var fallback = span.PreviousSpanId;
+                while (p != null && p.IsFinished) { fallback = p.PreviousSpanId; p = p.Previous; }
+                scope.SetActive(p, p == null ? fallback : null);
+            }
+        }
+        finally
+        {
+            if (span.OwnsScope) scope.Dispose();
+        }
     }
 
     public void AddBreadcrumb(Breadcrumb breadcrumb)
@@ -242,7 +356,7 @@ public sealed class LogTideClient : ILogTideClient
     private static readonly Dictionary<string, object?> SdkIdentity = new()
     {
         ["name"] = "logtide-dotnet",
-        ["version"] = typeof(LogTideClient).Assembly.GetName().Version?.ToString(3) ?? "unknown",
+        ["version"] = SdkInfo.Version,
     };
 
     private const int MaxCauseDepth = 10;
