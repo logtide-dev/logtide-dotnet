@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-17
+
+### Added
+
+- **`LogTide.SDK.OpenTelemetry` package**: `LogTideOpenTelemetry.ConfigureTracing(...)`, `services.AddLogTideOpenTelemetry(...)` and `TracerProviderBuilder.AddLogTide(...)` configure the official OpenTelemetry SDK to export to `/v1/otlp/traces` with `X-API-Key`. Options: `Dsn` or `ApiUrl` + `ApiKey`, `ServiceName`, `Environment`, `Release`, `TracesSampleRate`, `AddSource`, `InstrumentAspNetCore`, `InstrumentHttpClient`. Registers the W3C propagator and a parent-based sampler (`LogTideSampler`) using the trace-id rule below. The core package gets no new dependency
+- `ILogTideClient.StartSpan(string, SpanOptions)` with `Kind` (`SpanKind.Internal/Server/Client/Producer/Consumer`), `ParentSpanId`, `TraceId`, `Links`, `Attributes`, and the inbound `Sampled`/`TraceState`
+- `Span.RecordException`, `Span.AddLink`, `Span.SetStatus(status, message)`, `Span.Kind`, `Span.Links`, `Span.StatusMessage`
+- `ClientOptions.Environment` and `ClientOptions.Release`, exported as the `deployment.environment` and `service.version` resource attributes
+- `TraceSampling.ShouldSample(traceId, rate, out traceState)`
+- Logs written while an OpenTelemetry `Activity` is current carry its `trace_id` and `span_id`
+
+### Changed
+
+- **Spans are sent as strict OTLP/JSON**: camelCase keys (`resourceSpans`, `stringValue`), nanosecond timestamps as decimal strings, `kind`, instrumentation scope (`LogTide.SDK` and its version), attributes typed (`intValue`, `doubleValue`, `boolValue`, arrays) on spans, events and links, event attributes kept, status message. Before, LogTide stored the service as `unknown` and dropped attributes. The log wire format is unchanged
+- **`TracesSampleRate` is now applied**: once per trace at the root, by trace id (`T = ceil((1 - rate) * 2^56)`, kept when the last 14 hex digits of the trace id are `>= T`). Children and requests with an inbound `traceparent` follow the parent; flag `00` means the spans are not exported (logs still flow). Kept roots with `0 < rate < 1` carry `traceState` `ot=th:<T>`; an inbound `tracestate` is exported and forwarded as is
+- Server spans from `UseLogTide` are named `{METHOD} {route template}` (for example `GET /users/{id}`, path base included) and set `http.route`; without a matching route the name is just `{METHOD}`, no longer the raw path. They also set `http.method` and `http.target`
+- The inbound `traceparent` span id is now the parent of the server span (it was dropped). `X-Trace-Id` is only honoured when it is a 128-bit hex id (dashes allowed), otherwise a new trace id is generated
+- An exception escaping a request adds an `exception` event with `exception.type`, `exception.message` and `exception.stacktrace` (was `type`/`message`) and sets the status message. HTTP 5xx still ends as error
+- The `traceparent` response header uses the server span id and the real sampled flag
+- Finishing a span makes the previous span the active one again (it used to stay on the finished span). A span started inside another is its child
+- A span started with no ambient `LogTideScope` opens its own scope and trace, closed when the span finishes
+- `LogTideTraceparentHandler` sends the id of the active span with its sampled flag, plus `tracestate`. Without an active span it sends nothing instead of inventing a parent id that is never exported
+- With the OpenTelemetry preset enabled, `UseLogTide` does not start a second server span: it uses the request `Activity` for logs, the response header and exceptions
+- `Span.Finish` keeps an error status set earlier (for example by `RecordException`) instead of overwriting it with the default `Ok`
+- The SDK metadata version and the span scope version come from one constant
+
 ## [0.9.4] - 2026-06-11
 
 ### Added
