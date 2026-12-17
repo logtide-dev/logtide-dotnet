@@ -33,6 +33,9 @@ jobs:
       - name: Run Serilog tests
         run: dotnet test tests/LogTide.SDK.Serilog.Tests/LogTide.SDK.Serilog.Tests.csproj --no-build --configuration Release --verbosity normal
 
+      - name: Run OpenTelemetry tests
+        run: dotnet test tests/LogTide.SDK.OpenTelemetry.Tests/LogTide.SDK.OpenTelemetry.Tests.csproj --no-build --configuration Release --verbosity normal
+
   vulnerability-check:
     runs-on: ubuntu-latest
     steps:

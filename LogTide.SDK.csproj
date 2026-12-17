@@ -33,9 +33,11 @@
     <Compile Remove="examples\**" />
     <Compile Remove="tests\**" />
     <Compile Remove="Serilog\**" />
+    <Compile Remove="OpenTelemetry\**" />
     <None Remove="examples\**" />
     <None Remove="tests\**" />
     <None Remove="Serilog\**" />
+    <None Remove="OpenTelemetry\**" />
   </ItemGroup>
 
   <ItemGroup>
