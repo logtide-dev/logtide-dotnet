@@ -29,4 +29,4 @@ Without the generic host, use `LogTideOpenTelemetry.ConfigureTracing(o => ...)` 
 - W3C trace context and baggage propagators registered
 - with `LogTide.SDK`'s `UseLogTide()` middleware, no second server span is created: logs, the `traceparent` response header and escaping exceptions use the active span
 
-See the [main README](https://github.com/logtide-dev/logtide-sdk-csharp#opentelemetry) for details.
+See the [main README](https://github.com/logtide-dev/logtide-dotnet#opentelemetry) for details.
