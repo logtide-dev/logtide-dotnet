@@ -23,7 +23,8 @@
 - **Retry logic** with exponential backoff
 - **Circuit breaker** pattern for fault tolerance
 - **W3C traceparent** distributed tracing
-- **Span tracking** with OpenTelemetry-compatible export
+- **Span tracking** with strict OTLP/JSON export
+- **OpenTelemetry preset** (`LogTide.SDK.OpenTelemetry`)
 - **AsyncLocal scope** for ambient trace context
 - **Breadcrumbs** for event tracking within a scope
 - **Composable transport layer** (LogTide HTTP, OTLP)
@@ -44,6 +45,12 @@
 
 ```bash
 dotnet add package LogTide.SDK
+```
+
+For the OpenTelemetry preset:
+
+```bash
+dotnet add package LogTide.SDK.OpenTelemetry
 ```
 
 For Serilog integration:
@@ -113,8 +120,9 @@ app.Run();
 The middleware automatically:
 - Parses incoming `traceparent` headers (W3C standard)
 - Creates a `LogTideScope` per request
-- Starts and finishes a span per request
-- Emits `traceparent` response header
+- Starts a server span per request, named `{METHOD} {route template}` (just `{METHOD}` when no route matched), and finishes it when the request ends. A valid inbound `traceparent` becomes its parent and its sampled flag is honoured
+- Records an escaping exception as an `exception` event and sets the span status to error; HTTP 5xx is an error
+- Emits a `traceparent` response header with the server span id and the real sampled flag
 - Filters sensitive headers (`Authorization`, `Cookie`, etc.)
 
 ---
@@ -129,11 +137,60 @@ span.SetAttribute("order.id", "ORD-123");
 
 // ... do work ...
 
-span.AddEvent("validation-complete");
+span.AddEvent("validation-complete", new() { ["items"] = 3 });
 client.FinishSpan(span, SpanStatus.Ok);
 ```
 
-Spans are exported in OTLP format to `/v1/otlp/traces`.
+Pick the kind, add links and attributes at start, and record exceptions:
+
+```csharp
+var span = client.StartSpan("orders.publish", new SpanOptions
+{
+    Kind = SpanKind.Producer,                       // Internal (default), Server, Client, Producer, Consumer
+    Attributes = new() { ["queue"] = "orders" },
+    Links = new() { new SpanLink(otherTraceId, otherSpanId) }
+});
+try { /* ... */ }
+catch (Exception ex) { span.RecordException(ex); throw; }   // exception event + status error
+finally { client.FinishSpan(span); }
+```
+
+- A span started inside another becomes its child; finishing it makes the parent the active span again.
+- Without an ambient `LogTideScope` (queue jobs, commands) a span opens its own trace and nested spans join it. The scope closes when the span finishes, so call `FinishSpan` for every span you start.
+- `TracesSampleRate` is applied once, at the root of a trace, from the trace id. Child spans and requests that arrive with a `traceparent` follow the sampled flag they carry. When `0 < rate < 1` the exported spans carry `traceState: "ot=th:<T>"` so LogTide can scale counts. Logs are not affected by span sampling.
+- Spans are exported as OTLP/JSON to `/v1/otlp/traces`. `ClientOptions.Environment` and `ClientOptions.Release` become the `deployment.environment` and `service.version` resource attributes.
+- Outgoing calls: add `LogTideTraceparentHandler` to your `HttpClient` to send `traceparent` (and `tracestate`) for the active span. Without an active span nothing is sent.
+- Logs written inside a span carry its `trace_id` and `span_id`, also when the active span is an OpenTelemetry `Activity`.
+
+---
+
+## OpenTelemetry
+
+If you already use (or prefer) the official OpenTelemetry SDK, the `LogTide.SDK.OpenTelemetry` package configures it to export to LogTide. The core package does not depend on OpenTelemetry.
+
+```bash
+dotnet add package LogTide.SDK.OpenTelemetry
+```
+
+```csharp
+using LogTide.SDK.OpenTelemetry;
+
+// generic host (flushes on shutdown)
+builder.Services.AddLogTideOpenTelemetry(o =>
+{
+    o.Dsn = "https://lp_key@api.logtide.dev";   // or ApiUrl + ApiKey
+    o.ServiceName = "checkout";
+    o.Environment = "production";
+    o.Release = "1.4.2";
+    o.TracesSampleRate = 0.25;
+    o.AddSource("MyApp");                        // your ActivitySources
+});
+
+// or standalone: dispose the provider on exit to flush
+using var provider = LogTideOpenTelemetry.ConfigureTracing(o => { /* same options */ });
+```
+
+The preset exports OTLP over HTTP to `/v1/otlp/traces` with `X-API-Key`, registers the W3C trace context propagator, instruments ASP.NET Core and `HttpClient` (turn off with `InstrumentAspNetCore` / `InstrumentHttpClient`), and uses a parent-based sampler with the same trace-id rule as the core SDK. With it on, `UseLogTide()` does not start a second server span: it uses the request's active span, and logs, the `traceparent` response header and escaping exceptions use that span. You can also call `AddLogTide(...)` on a `TracerProviderBuilder` you manage yourself.
 
 ---
 
@@ -207,7 +264,9 @@ Log.Logger = new LoggerConfiguration()
 | `RetryDelayMs` | `int` | `1000` | Initial retry delay (exponential backoff) |
 | `CircuitBreakerThreshold` | `int` | `5` | Failures before opening circuit |
 | `CircuitBreakerResetMs` | `int` | `30000` | Time before retrying after circuit opens |
-| `TracesSampleRate` | `double` | `1.0` | Sample rate for traces |
+| `TracesSampleRate` | `double` | `1.0` | Fraction of traces kept, decided once at the root |
+| `Environment` | `string?` | `null` | `deployment.environment` on spans |
+| `Release` | `string?` | `null` | `service.version` on spans |
 | `Integrations` | `List<IIntegration>` | `[]` | Integrations to register |
 | `GlobalMetadata` | `Dictionary` | `{}` | Metadata added to all logs |
 | `Debug` | `bool` | `false` | Enable debug logging to console |

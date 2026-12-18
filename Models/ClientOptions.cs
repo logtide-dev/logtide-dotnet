@@ -28,9 +28,20 @@ public class ClientOptions
     public string ServiceName { get; set; } = "app";
 
     /// <summary>
-    /// Sample rate for traces (0.0 to 1.0). Default: 1.0.
+    /// Sample rate for traces (0.0 to 1.0), applied once per trace at its root. Children and requests
+    /// carrying a traceparent follow the parent decision. Default: 1.0.
     /// </summary>
     public double TracesSampleRate { get; set; } = 1.0;
+
+    /// <summary>
+    /// Deployment environment, exported as the <c>deployment.environment</c> resource attribute on spans.
+    /// </summary>
+    public string? Environment { get; set; }
+
+    /// <summary>
+    /// Service release or version, exported as the <c>service.version</c> resource attribute on spans.
+    /// </summary>
+    public string? Release { get; set; }
 
     /// <summary>
     /// Integrations to register on client initialization.

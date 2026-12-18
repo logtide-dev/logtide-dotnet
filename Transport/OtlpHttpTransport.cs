@@ -1,26 +1,37 @@
+using System.Buffers;
+using System.Collections;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using LogTide.SDK.Exceptions;
 using LogTide.SDK.Internal;
+using LogTide.SDK.Models;
 using LogTide.SDK.Tracing;
 
 namespace LogTide.SDK.Transport;
 
+/// <summary>
+/// Sends spans as OTLP/JSON (camelCase keys, 64-bit values as decimal strings)
+/// to <c>/v1/otlp/traces</c>.
+/// </summary>
 internal sealed class OtlpHttpTransport : ISpanTransport
 {
     private readonly HttpClient _httpClient;
     private readonly string _serviceName;
+    private readonly string? _environment;
+    private readonly string? _release;
 
-    public OtlpHttpTransport(HttpClient httpClient, string serviceName)
+    public OtlpHttpTransport(HttpClient httpClient, ClientOptions options)
     {
         _httpClient = httpClient;
-        _serviceName = serviceName;
+        _serviceName = options.ServiceName;
+        _environment = options.Environment;
+        _release = options.Release;
     }
 
     public async Task SendSpansAsync(IReadOnlyList<Span> spans, CancellationToken ct = default)
     {
-        var payload = BuildOtlpPayload(spans);
-        var json = JsonSerializer.Serialize(payload, JsonConfig.Options);
+        var json = BuildPayload(spans);
         using var content = new StringContent(json, Encoding.UTF8, "application/json");
         using var response = await _httpClient.PostAsync("/v1/otlp/traces", content, ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
@@ -31,34 +42,150 @@ internal sealed class OtlpHttpTransport : ISpanTransport
             };
     }
 
-    private object BuildOtlpPayload(IReadOnlyList<Span> spans) => new
+    internal string BuildPayload(IReadOnlyList<Span> spans)
     {
-        resourceSpans = new[]
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var w = new Utf8JsonWriter(buffer))
         {
-            new
-            {
-                resource = new
-                {
-                    attributes = new[] { new { key = "service.name", value = new { stringValue = _serviceName } } }
-                },
-                scopeSpans = new[]
-                {
-                    new { spans = spans.Select(ToOtlp).ToArray() }
-                }
-            }
-        }
-    };
+            w.WriteStartObject();
+            w.WriteStartArray("resourceSpans");
+            w.WriteStartObject();
 
-    private static object ToOtlp(Span s) => new
+            w.WriteStartObject("resource");
+            w.WriteStartArray("attributes");
+            WriteAttribute(w, "service.name", _serviceName);
+            if (!string.IsNullOrEmpty(_release)) WriteAttribute(w, "service.version", _release);
+            if (!string.IsNullOrEmpty(_environment)) WriteAttribute(w, "deployment.environment", _environment);
+            w.WriteEndArray();
+            w.WriteEndObject();
+
+            w.WriteStartArray("scopeSpans");
+            w.WriteStartObject();
+            w.WriteStartObject("scope");
+            w.WriteString("name", SdkInfo.PackageName);
+            w.WriteString("version", SdkInfo.Version);
+            w.WriteEndObject();
+            w.WriteStartArray("spans");
+            foreach (var span in spans) WriteSpan(w, span);
+            w.WriteEndArray();
+            w.WriteEndObject();
+            w.WriteEndArray();
+
+            w.WriteEndObject();
+            w.WriteEndArray();
+            w.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
+
+    private static void WriteSpan(Utf8JsonWriter w, Span s)
     {
-        traceId = s.TraceId,
-        spanId = s.SpanId,
-        parentSpanId = s.ParentSpanId,
-        name = s.Name,
-        startTimeUnixNano = s.StartTime.ToUnixTimeMilliseconds() * 1_000_000L,
-        endTimeUnixNano = (s.EndTime ?? DateTimeOffset.UtcNow).ToUnixTimeMilliseconds() * 1_000_000L,
-        status = new { code = (int)s.Status },
-        attributes = s.Attributes.Select(kv => new { key = kv.Key, value = new { stringValue = kv.Value?.ToString() } }).ToArray(),
-        events = s.Events.Select(e => new { name = e.Name, timeUnixNano = e.Timestamp.ToUnixTimeMilliseconds() * 1_000_000L }).ToArray()
-    };
+        w.WriteStartObject();
+        w.WriteString("traceId", s.TraceId);
+        w.WriteString("spanId", s.SpanId);
+        if (!string.IsNullOrEmpty(s.ParentSpanId)) w.WriteString("parentSpanId", s.ParentSpanId);
+        if (!string.IsNullOrEmpty(s.TraceState)) w.WriteString("traceState", s.TraceState);
+        w.WriteString("name", s.Name);
+        w.WriteNumber("kind", (int)s.Kind);
+        w.WriteString("startTimeUnixNano", s.StartUnixNano.ToString(CultureInfo.InvariantCulture));
+        w.WriteString("endTimeUnixNano", s.EndUnixNano.ToString(CultureInfo.InvariantCulture));
+
+        w.WriteStartArray("attributes");
+        WriteAttributes(w, s.Attributes);
+        w.WriteEndArray();
+
+        w.WriteStartArray("events");
+        foreach (var e in s.Events)
+        {
+            w.WriteStartObject();
+            w.WriteString("timeUnixNano", Span.ToUnixNano(e.Timestamp).ToString(CultureInfo.InvariantCulture));
+            w.WriteString("name", e.Name);
+            w.WriteStartArray("attributes");
+            WriteAttributes(w, e.Attributes);
+            w.WriteEndArray();
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+
+        w.WriteStartArray("links");
+        foreach (var l in s.Links)
+        {
+            if (l == null) continue;
+            w.WriteStartObject();
+            w.WriteString("traceId", l.TraceId);
+            w.WriteString("spanId", l.SpanId);
+            w.WriteStartArray("attributes");
+            WriteAttributes(w, l.Attributes);
+            w.WriteEndArray();
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+
+        w.WriteStartObject("status");
+        w.WriteNumber("code", (int)s.Status);
+        if (!string.IsNullOrEmpty(s.StatusMessage)) w.WriteString("message", s.StatusMessage);
+        w.WriteEndObject();
+
+        w.WriteEndObject();
+    }
+
+    private static void WriteAttributes(Utf8JsonWriter w, Dictionary<string, object?> attributes)
+    {
+        foreach (var kv in attributes)
+        {
+            if (kv.Value == null) continue;
+            WriteAttribute(w, kv.Key, kv.Value);
+        }
+    }
+
+    private static void WriteAttribute(Utf8JsonWriter w, string key, object value)
+    {
+        w.WriteStartObject();
+        w.WriteString("key", key);
+        w.WritePropertyName("value");
+        WriteAnyValue(w, value);
+        w.WriteEndObject();
+    }
+
+    private static void WriteAnyValue(Utf8JsonWriter w, object value)
+    {
+        w.WriteStartObject();
+        switch (value)
+        {
+            case string s:
+                w.WriteString("stringValue", s);
+                break;
+            case bool b:
+                w.WriteBoolean("boolValue", b);
+                break;
+            case sbyte or byte or short or ushort or int or uint or long:
+                w.WriteString("intValue", Convert.ToInt64(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture));
+                break;
+            case ulong u when u <= long.MaxValue:
+                w.WriteString("intValue", u.ToString(CultureInfo.InvariantCulture));
+                break;
+            case float or double or decimal:
+                var d = Convert.ToDouble(value, CultureInfo.InvariantCulture);
+                if (double.IsNaN(d) || double.IsInfinity(d))
+                    w.WriteString("stringValue", d.ToString(CultureInfo.InvariantCulture));
+                else
+                    w.WriteNumber("doubleValue", d);
+                break;
+            case IEnumerable seq when value is not IDictionary:
+                w.WriteStartObject("arrayValue");
+                w.WriteStartArray("values");
+                foreach (var item in seq)
+                {
+                    if (item == null) continue;
+                    WriteAnyValue(w, item);
+                }
+                w.WriteEndArray();
+                w.WriteEndObject();
+                break;
+            default:
+                w.WriteString("stringValue", Convert.ToString(value, CultureInfo.InvariantCulture) ?? "");
+                break;
+        }
+        w.WriteEndObject();
+    }
 }

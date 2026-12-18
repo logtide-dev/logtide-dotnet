@@ -24,6 +24,7 @@
 
   <ItemGroup>
     <Compile Remove="LogTide.SDK.Serilog.Tests\**" />
+    <Compile Remove="LogTide.SDK.OpenTelemetry.Tests\**" />
   </ItemGroup>
 
   <ItemGroup>

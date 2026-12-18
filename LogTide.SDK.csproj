@@ -8,7 +8,7 @@
 
     <!-- Package Info -->
     <PackageId>LogTide.SDK</PackageId>
-    <Version>0.9.4</Version>
+    <Version>0.10.0</Version>
     <Authors>LogTide</Authors>
     <Company>LogTide</Company>
     <Description>Official .NET SDK for LogTide - A powerful log management platform. Features automatic batching, retry logic, circuit breaker, distributed tracing, and ASP.NET Core middleware.</Description>
@@ -33,9 +33,11 @@
     <Compile Remove="examples\**" />
     <Compile Remove="tests\**" />
     <Compile Remove="Serilog\**" />
+    <Compile Remove="OpenTelemetry\**" />
     <None Remove="examples\**" />
     <None Remove="tests\**" />
     <None Remove="Serilog\**" />
+    <None Remove="OpenTelemetry\**" />
   </ItemGroup>
 
   <ItemGroup>
