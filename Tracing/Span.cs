@@ -143,6 +143,14 @@ public sealed class SpanOptions
     /// <summary>Span kind. Default: <see cref="SpanKind.Internal"/>.</summary>
     public SpanKind Kind { get; set; } = SpanKind.Internal;
 
+    /// <summary>
+    /// Default true: the span becomes the active span of the current scope until it finishes. False makes a
+    /// span that leaves the ambient context alone: its trace, parent and sampling come only from these
+    /// options, and without a <see cref="TraceId"/> it starts a new trace. For work that outlives the code
+    /// that started it, such as a streamed response.
+    /// </summary>
+    public bool Activate { get; set; } = true;
+
     /// <summary>Explicit parent span id (for example from an inbound traceparent). Default: the active span, if any.</summary>
     public string? ParentSpanId { get; set; }
 

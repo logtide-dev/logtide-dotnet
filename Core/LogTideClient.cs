@@ -174,6 +174,8 @@ public sealed class LogTideClient : ILogTideClient
 
     private Span StartSpanCore(string name, SpanOptions options)
     {
+        if (!options.Activate) return StartDetachedSpan(name, options);
+
         var scope = LogTideScope.Current;
         var ownsScope = false;
         if (scope == null || (options.TraceId != null && options.TraceId != scope.TraceId))
@@ -218,14 +220,38 @@ public sealed class LogTideClient : ILogTideClient
         span.OwnsScope = ownsScope;
         span.Previous = previous;
         span.PreviousSpanId = previous == null ? scope.SpanId : null;
+        Decorate(span, options);
+
+        scope.SetActive(span);
+        return span;
+    }
+
+    private Span StartDetachedSpan(string name, SpanOptions options)
+    {
+        var traceId = options.TraceId ?? W3CTraceContext.GenerateTraceId();
+        var traceState = options.TraceState;
+        var sampled = options.Sampled ?? true;
+        if (options.Sampled == null && options.ParentSpanId == null)
+        {
+            sampled = TraceSampling.ShouldSample(traceId, _options.TracesSampleRate, out var th);
+            traceState ??= th;
+        }
+
+        var span = _spanManager.StartSpan(name, traceId, options.ParentSpanId);
+        span.Kind = options.Kind;
+        span.Sampled = sampled;
+        span.TraceState = traceState;
+        Decorate(span, options);
+        return span;
+    }
+
+    private static void Decorate(Span span, SpanOptions options)
+    {
         if (options.Attributes != null)
             foreach (var kv in options.Attributes) span.SetAttribute(kv.Key, kv.Value);
         if (options.Links != null)
             foreach (var link in options.Links)
                 if (link != null) span.AddLink(link.TraceId, link.SpanId, link.Attributes);
-
-        scope.SetActive(span);
-        return span;
     }
 
     public void FinishSpan(Span span, SpanStatus status = SpanStatus.Ok)
