@@ -104,8 +104,7 @@ internal sealed class LogTidePipelinePolicy(ILogTideClient client, AiOptions opt
             if (message.BufferResponse)
             {
                 // the pipeline has the whole body already: reading it takes nothing from the caller
-                exchange.Data(response.Content.ToMemory().Span);
-                exchange.Complete();
+                exchange.Whole(response.Content.ToMemory().Span);
             }
             else if (response.ContentStream is { } stream)
             {

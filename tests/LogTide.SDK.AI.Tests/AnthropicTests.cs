@@ -174,6 +174,32 @@ public sealed class AnthropicTests : IAsyncLifetime
         Assert.Equal(1, (await _server.Span()).Status);
     }
 
+    [Theory] // A03: cancelled before the first byte; aborting a call that does not stream is an error
+    [InlineData(false, 2)]
+    [InlineData(true, 1)]
+    public async Task CancellingBeforeTheAnswer(bool streaming, int status)
+    {
+        _server.Replies.Enqueue(Reply.Json(Message()) with { Delay = TimeSpan.FromSeconds(5) });
+        using var cts = new CancellationTokenSource(150);
+        var client = Client();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => streaming
+            ? Count(client.Messages.CreateStreaming(Ask(), cts.Token))
+            : client.Messages.Create(Ask(), cts.Token));
+        Assert.Equal(status, (await _server.Span()).Status);
+    }
+
+    [Fact] // a timeout of the client's own is a failure
+    public async Task ATimeoutIsAnError()
+    {
+        _server.Replies.Enqueue(Reply.Json(Message()) with { Delay = TimeSpan.FromSeconds(5) });
+        var client = new AnthropicClient(new ClientOptions
+        {
+            ApiKey = "k", BaseUrl = _server.Url, MaxRetries = 0, Timeout = TimeSpan.FromMilliseconds(150),
+        }).WithLogTide(_server.LogTide);
+        await Assert.ThrowsAnyAsync<Exception>(() => Count(client.Messages.CreateStreaming(Ask())));
+        Assert.Equal(2, (await _server.Span()).Status);
+    }
+
     [Fact] // the client's idle timeout is a failure, not an abandoned stream
     public async Task AStreamThatGoesSilentIsAnError()
     {
@@ -496,6 +522,24 @@ public sealed class AnthropicTests : IAsyncLifetime
         Assert.Equal("conv", span["gen_ai.conversation.id"]);
         Assert.Equal(fails ? 2 : 1, span.Status);
         if (!fails) AssertChat(span);
+    }
+
+    [Fact] // a thread takes the conversation of the send, or else the one it was made in
+    public async Task AThreadSendsInTheCurrentConversation()
+    {
+        _server.Handler = _ => Reply.Json(Message());
+        var client = Client();
+        var thread = LogTideAi.WithConversation("made", () => client.Beta.Messages.Thread(new ThreadCreateParams
+        {
+            Model = "claude-test",
+            MaxTokens = 64,
+            Messages = [new BetaUserMessageParam { Content = "hi" }],
+        }));
+        await thread.Send();
+        thread.Append(new BetaUserMessageParam { Content = "again" });
+        await LogTideAi.WithConversation("sent", () => thread.Send());
+        var ids = (await _server.Spans()).Select(s => (string)s["gen_ai.conversation.id"]!).ToList();
+        Assert.Equal(["made", "sent"], ids);
     }
 
     [Fact] // A15: the client's own IChatClient, and the typed helpers

@@ -56,10 +56,12 @@ internal class ContextProxy<T> : DispatchProxy where T : class
         }
     }
 
-    // tool runners and message threads mark their requests
+    // A tool runner sends on its own: it keeps the context it was made in. Anything else is a call of the
+    // application, a thread's Send included, so what is current wins.
     private AiContext Capture(object? parameters) => AiContext.Capture(_made,
-        preferMade: parameters is BetaModels::MessageCreateParams p && FromHelper(p.RawHeaderData));
+        preferMade: parameters is BetaModels::MessageCreateParams p && FromToolRunner(p.RawHeaderData));
 
-    private static bool FromHelper(IReadOnlyDictionary<string, JsonElement> headers) =>
-        headers.Keys.Any(k => k.Equals("x-stainless-helper", StringComparison.OrdinalIgnoreCase));
+    private static bool FromToolRunner(IReadOnlyDictionary<string, JsonElement> headers) => headers.Any(h =>
+        h.Key.Equals("x-stainless-helper", StringComparison.OrdinalIgnoreCase)
+        && h.Value.ToString().Contains("BetaToolRunner", StringComparison.Ordinal));
 }

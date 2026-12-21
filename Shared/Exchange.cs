@@ -97,6 +97,19 @@ internal sealed class Exchange
         }
     }
 
+    /// <summary>A body the client holds already, of any size.</summary>
+    public void Whole(ReadOnlySpan<byte> body)
+    {
+        lock (_gate)
+        {
+            if (_done) return;
+            if (_status != null) Data(body);
+            else if (Json.Parse(body) is { } data) Guard(() => _api.Response(_call, data));
+            _body = null;
+            Finish(null);
+        }
+    }
+
     /// <summary>The answer was read to its end, or the caller is done with it.</summary>
     public void Complete()
     {

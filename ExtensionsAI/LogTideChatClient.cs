@@ -58,8 +58,11 @@ internal sealed class RecordedChatClient(IChatClient inner, ILogTideClient logti
     private async IAsyncEnumerable<ChatResponseUpdate> Follow(IEnumerable<ChatMessage> messages, ChatOptions? chatOptions,
         CancellationToken callToken, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(callToken, cancellationToken);
-        var token = cancellationToken.CanBeCanceled ? linked.Token : callToken;
+        // as the async iterators of the clients do with the two tokens
+        using var linked = callToken.CanBeCanceled && cancellationToken.CanBeCanceled && callToken != cancellationToken
+            ? CancellationTokenSource.CreateLinkedTokenSource(callToken, cancellationToken)
+            : null;
+        var token = linked?.Token ?? (cancellationToken.CanBeCanceled ? cancellationToken : callToken);
         messages = messages as IReadOnlyCollection<ChatMessage> ?? messages.ToList();
         using var call = Start(messages, chatOptions);
         var updates = new List<ChatResponseUpdate>();

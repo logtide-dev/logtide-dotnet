@@ -465,4 +465,75 @@ public sealed class OpenAITests : IAsyncLifetime
         Assert.Equal(0, theirs);
         AssertChat(await _server.Span());
     }
+
+    [Theory] // A15: every lazy stream, made in a conversation and read outside it
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task EveryLazyStreamIsRecordedOnce(bool synchronous, bool fails)
+    {
+        _server.Replies.Enqueue(fails ? Reply.Json("""{"error":{"message":"no"}}""", 400) : Streamed());
+        var chat = Chat();
+        Action read;
+        if (synchronous)
+        {
+            var stream = LogTideAi.WithConversation("conv", () => chat.CompleteChatStreaming(new UserChatMessage("hi")));
+            read = () => stream.Count();
+        }
+        else
+        {
+            var stream = LogTideAi.WithConversation("conv", () => chat.CompleteChatStreamingAsync(new UserChatMessage("hi")));
+            read = () => Read(stream).GetAwaiter().GetResult();
+        }
+        Assert.Empty(_server.Requests);
+        if (fails) await Assert.ThrowsAsync<ClientResultException>(() => Task.Run(read));
+        else await Task.Run(read);
+
+        var span = await _server.Span();
+        Assert.Equal("conv", span["gen_ai.conversation.id"]);
+        Assert.Equal(fails ? 2 : 1, span.Status);
+    }
+
+    [Theory] // A03, A04, A05 on a responses stream
+    [InlineData("abandoned")]
+    [InlineData("cut")]
+    [InlineData("error")]
+    public async Task AResponsesStreamThatDoesNotFinish(string how)
+    {
+        var release = new TaskCompletionSource();
+        var started = Event("response.created", "\"sequence_number\":0,\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1,\"status\":\"in_progress\",\"model\":\"gpt-test-2\",\"output\":[],\"tools\":[],\"parallel_tool_calls\":true}");
+        _server.Replies.Enqueue(how switch
+        {
+            "abandoned" => Reply.Events(started) with { Hold = release.Task },
+            "cut" => Reply.Events(started) with { Cut = true },
+            _ => Reply.Json("""{"error":{"message":"MARKER"}}""", 400),
+        });
+        var responses = Client().GetResponsesClient();
+        var error = await Record.ExceptionAsync(async () =>
+        {
+            await using var stream = await responses.CreateResponseStreamingAsync("gpt-test", "q");
+            await foreach (var _ in stream)
+                if (how == "abandoned") break;
+        });
+        var span = await _server.Span();
+        release.SetResult();
+        Assert.Equal(how == "abandoned" ? 1 : 2, span.Status);
+        Assert.Equal(how == "abandoned", error == null);
+        if (how != "error") Assert.Equal("gpt-test-2", span["gen_ai.response.model"]);
+    }
+
+    [Fact] // the bytes the client reads are the bytes the provider sent
+    public async Task TheBodyReachesTheCallerUnchanged()
+    {
+        var sent = Chunk("{\"content\":\"perch\u00e9 \U0001F600\"}") + Done;
+        _server.Replies.Enqueue(Reply.Events(sent));
+        var result = await Chat().CompleteChatAsync(
+            BinaryContent.Create(BinaryData.FromString("""{"model":"gpt-test","stream":true,"messages":[]}""")),
+            new RequestOptions { BufferResponse = false });
+        using var reader = new StreamReader(result.GetRawResponse().ContentStream!);
+        Assert.Equal(sent, await reader.ReadToEndAsync());
+        Assert.Equal("gpt-test-2", (await _server.Span())["gen_ai.response.model"]);
+    }
+
 }
