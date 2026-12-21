@@ -8,7 +8,7 @@
 
     <!-- Package Info -->
     <PackageId>LogTide.SDK.Extensions.AI</PackageId>
-    <Version>0.10.0</Version>
+    <Version>0.11.0</Version>
     <Authors>LogTide</Authors>
     <Company>LogTide</Company>
     <Description>Record the calls of any Microsoft.Extensions.AI IChatClient in LogTide: conversations, tokens and errors, as spans.</Description>
