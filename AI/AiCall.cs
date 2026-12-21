@@ -97,7 +97,7 @@ public sealed class AiCall : IDisposable
         lock (_gate) _claim ??= new AiClaim();
         var current = AiContext.Ambient;
         return AiContext.In(current == null
-            ? new Ambient(null, null, _claim, default)
+            ? new Ambient(null, null, _claim, null)
             : current with { Claim = _claim }, action);
     }
 
@@ -111,6 +111,10 @@ public sealed class AiCall : IDisposable
             span.SetAttribute("gen_ai.request.model", model);
         });
     }
+
+    /// <summary>For hooks that see each attempt: how many times the request was sent before.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public void RecordResendCount(int count) => Do(span => span.SetAttribute("http.request.resend_count", (long)count));
 
     /// <summary>Messages sent; only recorded with content capture on, and never for embeddings.</summary>
     public void RecordInput(IReadOnlyList<AiPart>? systemInstructions, IReadOnlyList<AiMessage>? messages)

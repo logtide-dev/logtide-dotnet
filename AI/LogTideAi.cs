@@ -23,7 +23,7 @@ public static class LogTideAi
     {
         var current = AiContext.Ambient;
         return AiContext.In(current == null
-            ? new Ambient(conversationId, null, null, default)
+            ? new Ambient(conversationId, null, null, null)
             : current with { ConversationId = conversationId }, action);
     }
 

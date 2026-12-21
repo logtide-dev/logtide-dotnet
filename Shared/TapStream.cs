@@ -61,7 +61,7 @@ internal sealed class TapStream(Stream inner, Exchange exchange) : Stream
     {
         // the token of the call tells a caller's cancellation from a timeout of the client's own
         var caller = AiContext.CallerToken;
-        exchange.Fail(error, caller.CanBeCanceled ? caller.IsCancellationRequested : token.IsCancellationRequested);
+        exchange.Fail(error, (caller ?? token).IsCancellationRequested);
     }
 
     protected override void Dispose(bool disposing)

@@ -8,7 +8,7 @@ namespace LogTide.SDK.AI;
 /// <summary>Where a span goes: under another span, or (no span id) at the root of a trace.</summary>
 internal sealed record AiParent(string TraceId, string? SpanId, bool? Sampled, string? TraceState);
 
-internal sealed record Ambient(string? ConversationId, AiParent? Parent, AiClaim? Claim, CancellationToken Caller);
+internal sealed record Ambient(string? ConversationId, AiParent? Parent, AiClaim? Claim, CancellationToken? Caller);
 
 /// <summary>Set by the call that a provider hook records inside an outer one.</summary>
 internal sealed class AiClaim
@@ -34,23 +34,26 @@ public sealed class AiContext
         _parent = parent;
     }
 
-    /// <summary>The token the application gave to the call being made, when it is known.</summary>
-    public static CancellationToken CallerToken => Current.Value?.Caller ?? default;
+    /// <summary>The token the application gave to the call being made; null when it is not known.</summary>
+    public static CancellationToken? CallerToken => Current.Value?.Caller;
 
     internal static Ambient? Ambient => Current.Value;
 
     /// <summary>
     /// The context of now. <paramref name="made"/> is that of the object being used (a service, a
-    /// client), and fills what now does not say.
+    /// client), and fills what now does not say. With <paramref name="preferMade"/> it wins instead: for
+    /// requests that a helper of the object sends on its own.
     /// </summary>
-    public static AiContext Capture(AiContext? made = null)
+    public static AiContext Capture(AiContext? made = null, bool preferMade = false)
     {
         try
         {
             var ambient = Current.Value;
-            return new AiContext(
-                ambient?.ConversationId ?? made?._conversationId,
-                ambient?.Parent ?? ParentOf(null) ?? made?._parent);
+            var conversation = ambient?.ConversationId;
+            var parent = ambient?.Parent ?? ParentOf(null);
+            return preferMade
+                ? new AiContext(made?._conversationId ?? conversation, made?._parent ?? parent)
+                : new AiContext(conversation ?? made?._conversationId, parent ?? made?._parent);
         }
         catch
         {
@@ -59,9 +62,9 @@ public sealed class AiContext
     }
 
     /// <summary>Run <paramref name="action"/> in this context.</summary>
-    public T Run<T>(Func<T> action, CancellationToken caller = default) =>
+    public T Run<T>(Func<T> action, CancellationToken? caller = null) =>
         In(new Ambient(_conversationId ?? Current.Value?.ConversationId, _parent ?? Current.Value?.Parent,
-            Current.Value?.Claim, caller.CanBeCanceled ? caller : CallerToken), action);
+            Current.Value?.Claim, caller ?? CallerToken), action);
 
     /// <summary>Every step of the enumeration, and its disposal, runs in this context.</summary>
     public async IAsyncEnumerable<T> Restore<T>(IAsyncEnumerable<T> source, CancellationToken caller = default,
