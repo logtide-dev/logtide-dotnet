@@ -34,6 +34,14 @@
     <Compile Remove="tests\**" />
     <Compile Remove="Serilog\**" />
     <Compile Remove="OpenTelemetry\**" />
+    <Compile Remove="OpenAI\**" />
+    <Compile Remove="Anthropic\**" />
+    <Compile Remove="ExtensionsAI\**" />
+    <Compile Remove="Shared\**" />
+    <None Remove="OpenAI\**" />
+    <None Remove="Anthropic\**" />
+    <None Remove="ExtensionsAI\**" />
+    <None Remove="Shared\**" />
     <None Remove="examples\**" />
     <None Remove="tests\**" />
     <None Remove="Serilog\**" />

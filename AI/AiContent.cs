@@ -69,6 +69,7 @@ internal static class AiContent
             {
                 null => null,
                 string s => Parse(s),
+                JsonValue v when v.TryGetValue<string>(out var s) => Parse(s),
                 JsonNode n => n.DeepClone(),
                 _ => JsonSerializer.SerializeToNode(input, input.GetType(), Options),
             };
