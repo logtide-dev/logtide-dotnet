@@ -34,6 +34,8 @@
 
   <ItemGroup>
     <PackageReference Include="OpenAI" Version="2.15.0" />
+    <!-- the version OpenAI asks for has a known advisory -->
+    <PackageReference Include="System.Text.Json" Version="10.0.16" />
   </ItemGroup>
 
   <ItemGroup>
