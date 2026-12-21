@@ -25,6 +25,7 @@
 - **W3C traceparent** distributed tracing
 - **Span tracking** with strict OTLP/JSON export
 - **OpenTelemetry preset** (`LogTide.SDK.OpenTelemetry`)
+- **AI calls** as spans: conversations, tokens and errors (`LogTide.SDK.OpenAI`, `LogTide.SDK.Anthropic`, `LogTide.SDK.Extensions.AI`)
 - **AsyncLocal scope** for ambient trace context
 - **Breadcrumbs** for event tracking within a scope
 - **Composable transport layer** (LogTide HTTP, OTLP)
@@ -57,6 +58,14 @@ For Serilog integration:
 
 ```bash
 dotnet add package LogTide.SDK.Serilog
+```
+
+To record calls to language models, add the package of the client you use:
+
+```bash
+dotnet add package LogTide.SDK.OpenAI
+dotnet add package LogTide.SDK.Anthropic
+dotnet add package LogTide.SDK.Extensions.AI
 ```
 
 ## Quick Start
@@ -191,6 +200,80 @@ using var provider = LogTideOpenTelemetry.ConfigureTracing(o => { /* same option
 ```
 
 The preset exports OTLP over HTTP to `/v1/otlp/traces` with `X-API-Key`, registers the W3C trace context propagator, instruments ASP.NET Core and `HttpClient` (turn off with `InstrumentAspNetCore` / `InstrumentHttpClient`), and uses a parent-based sampler with the same trace-id rule as the core SDK. With it on, `UseLogTide()` does not start a second server span: it uses the request's active span, and logs, the `traceparent` response header and escaping exceptions use that span. You can also call `AddLogTide(...)` on a `TracerProviderBuilder` you manage yourself.
+
+---
+
+## AI Calls
+
+Calls to language models are recorded as spans, so LogTide shows them as conversations with tokens and errors. The core package depends on no AI client: each client has its own package.
+
+```csharp
+using System.ClientModel;
+using Anthropic;
+using LogTide.SDK.AI;
+using LogTide.SDK.Anthropic;
+using LogTide.SDK.OpenAI;
+
+var openai = new LogTideOpenAIClient(logtide, new ApiKeyCredential(openAiKey));
+var chat = openai.GetChatClient("gpt-4o");
+
+var anthropic = new AnthropicClient().WithLogTide(logtide);
+
+await LogTideAi.WithConversation(ticketId, async () =>
+{
+    await foreach (var update in chat.CompleteChatStreamingAsync(question))
+        Console.Write(update.ContentUpdate.Count > 0 ? update.ContentUpdate[0].Text : "");
+});
+```
+
+The wrapped client returns the same results, errors and streams. With a null LogTide client it records nothing.
+
+| Client | How | Recorded |
+|--------|-----|----------|
+| [OpenAI](OpenAI/README.md) | `LogTideOpenAIClient`, `LogTideChatClient`, or `options.AddLogTide(logtide)` | chat completions, responses, embeddings |
+| [Anthropic](Anthropic/README.md) | `client.WithLogTide(logtide)` | messages and beta messages, tool runners, message threads |
+| [Microsoft.Extensions.AI](ExtensionsAI/README.md) | `chatClient.WithLogTide(logtide)` | any `IChatClient` |
+
+### Content and options
+
+```csharp
+var ai = new AiOptions
+{
+    CaptureContent = false,   // default: no prompts, answers, tool data or error messages
+    ConversationId = "abc",   // for every call of this client; WithConversation wins over it
+    Provider = "groq",        // for OpenAI or Anthropic compatible providers
+    Scope = null,             // make the calls children of this scope's span
+};
+```
+
+With content off, a failed call records the error type and the HTTP status, never the provider's message, which can quote the prompt. With `CaptureContent = true` messages and system instructions are recorded in the OpenTelemetry GenAI shape. Images, audio and documents are replaced by their type and size and links to them are left out, also inside tool results. Each attribute is kept under 10 240 characters: the oldest messages are dropped first, then long strings are shortened.
+
+`gen_ai.usage.input_tokens` is always all input tokens, cached ones included, also for Anthropic, which counts them apart. Values the provider does not send are left out.
+
+A call is a child of the active span: a `LogTideScope` span or a recorded `Activity`. Otherwise it starts its own trace. Streams and tool runners send their requests later, and keep the conversation and parent span of the call that made them. An abandoned or cancelled stream is not an error. A call whose response is never read is not recorded, and past 1000 open calls the oldest is dropped.
+
+### Other providers and tools
+
+```csharp
+using var call = logtide.StartAiCall(new AiCallInfo { Provider = "mistral", Model = "mistral-large-latest" });
+try
+{
+    var answer = await AskMistral(question);
+    call.RecordResponse(new AiResponse { Model = answer.Model, Id = answer.Id, FinishReasons = ["stop"] });
+    call.RecordUsage(new AiUsage { InputTokens = answer.PromptTokens, OutputTokens = answer.CompletionTokens });
+}
+catch (Exception e)
+{
+    call.RecordError(e);
+    throw;
+}
+
+// a tool your code runs for the model
+using var tool = logtide.StartAiCall(new AiCallInfo { Operation = "execute_tool", ToolName = "get_order", ToolArguments = args });
+tool.RecordResponse(new AiResponse { ToolResult = await GetOrder(args) });
+```
+
+`InputTokens` must include cached tokens. Tool arguments and results are recorded only with `CaptureContent = true`.
 
 ---
 

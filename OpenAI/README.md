@@ -1,1 +1,40 @@
 # LogTide.SDK.OpenAI
+
+Record the calls of the official [`OpenAI`](https://www.nuget.org/packages/OpenAI) client in [LogTide](https://logtide.dev): conversations, tokens and errors, as spans.
+
+```bash
+dotnet add package LogTide.SDK.OpenAI
+```
+
+```csharp
+using System.ClientModel;
+using LogTide.SDK.Core;
+using LogTide.SDK.OpenAI;
+
+await using var logtide = LogTideClient.FromDsn("https://lp_key@api.logtide.dev");
+var openai = new LogTideOpenAIClient(logtide, new ApiKeyCredential(openAiKey));
+
+var chat = openai.GetChatClient("gpt-4o");              // chat completions
+var responses = openai.GetResponsesClient();            // responses (experimental in OpenAI: OPENAI001)
+var embeddings = openai.GetEmbeddingClient("text-embedding-3-small");
+```
+
+`new LogTideChatClient(logtide, "gpt-4o", credential)` builds a single chat client. Both take the usual `OpenAIClientOptions` and an `AiOptions` (content capture, conversation, provider name, parent scope). Embedding input is never recorded.
+
+For a client that is built another way, such as `AzureOpenAIClient`, add the recorder to its options:
+
+```csharp
+var options = new OpenAIClientOptions().AddLogTide(logtide);
+```
+
+A chat stream is sent when it is first read. With `AddLogTide` alone it takes the conversation and parent span of that moment; the two LogTide client types keep those of the call that made it. The same holds for a stream of `AsIChatClient()`: to keep the context of the call, wrap the `IChatClient` with `LogTide.SDK.Extensions.AI`.
+
+There is one span per call, retries included.
+
+## The client's own spans
+
+The `OpenAI` client can emit spans of its own. They are off unless you set the `OpenAI.Experimental.EnableOpenTelemetry` AppContext switch or `OPENAI_EXPERIMENTAL_ENABLE_OPEN_TELEMETRY=true`. Leave it off when you use this package and export the client's activity source to LogTide, or each call is counted twice.
+
+## Not recorded
+
+The Assistants and Realtime APIs, batches, the legacy completions endpoint, audio, images, and reading back a background response.
