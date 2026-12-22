@@ -226,7 +226,7 @@ await LogTideAi.WithConversation(ticketId, async () =>
 });
 ```
 
-The wrapped client returns the same results, errors and streams. With a null LogTide client it records nothing.
+The wrapped client returns the same results, errors and streams. With a null LogTide client it records nothing. A client's own spans are turned off on the wrapped copy, so a call is not counted twice (`keepClientTelemetry: true` keeps them).
 
 | Client | How | Recorded |
 |--------|-----|----------|
@@ -250,7 +250,7 @@ With content off, a failed call records the error type and the HTTP status, neve
 
 `gen_ai.usage.input_tokens` is always all input tokens, cached ones included, also for Anthropic, which counts them apart. Values the provider does not send are left out.
 
-A call is a child of the active span: a `LogTideScope` span or a recorded `Activity`. Otherwise it starts its own trace. Streams and tool runners send their requests later, and keep the conversation and parent span of the call that made them. An abandoned or cancelled stream is not an error. A call whose response is never read is not recorded, and past 1000 open calls the oldest is dropped.
+A call is a child of the active span: a `LogTideScope` span or a recorded `Activity`. Otherwise it starts its own trace. A stream sends its request later, and keeps the conversation and parent span of the call that made it. An abandoned or cancelled stream is not an error. A call still open when the LogTide client is disposed, or when the process ends, is sent with what it had received. Past 1000 open calls the oldest is dropped. Embedding input is never recorded, not even through an error message.
 
 ### Other providers and tools
 

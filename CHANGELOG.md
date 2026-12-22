@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`LogTide.SDK.Anthropic` package**: `client.WithLogTide(...)` and `LogTideAnthropicHandler` record the messages of the official `Anthropic` client, with tool runners and message threads. The client's own spans are turned off on the wrapped client
 - **`LogTide.SDK.Extensions.AI` package**: `chatClient.WithLogTide(...)` records any `IChatClient`, and steps aside when the request is already recorded further down
 - `SpanOptions.Activate`: false starts a span that does not become the active one
+- Disposing the client, or ending the process, sends the model calls still open with what they had received
 
 ## [0.10.0] - 2026-12-17
 
