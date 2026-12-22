@@ -1,5 +1,4 @@
 using System.Reflection;
-using System.Text.Json;
 using Anthropic;
 using LogTide.SDK.AI;
 using Beta = Anthropic.Services.Beta;
@@ -9,23 +8,19 @@ using Services = Anthropic.Services;
 namespace LogTide.SDK.Anthropic;
 
 /// <summary>
-/// Keeps the conversation and parent span of the application's call for requests sent later: by a
-/// stream, a tool runner or a message thread. Every member is forwarded to the client. A generated proxy,
-/// so that a member added by a later version of the client is forwarded too.
+/// Keeps the conversation and parent span of a streaming call for the request it sends when read. Nothing
+/// is taken when a service is read: an application may keep it for its whole life. Every member is
+/// forwarded to the client. A generated proxy, so that a member added by a later version of the client is
+/// forwarded too.
 /// </summary>
 internal class ContextProxy<T> : DispatchProxy where T : class
 {
     private T _inner = null!;
 
-    // the context of when the application reached for this object, which is what a helper starts from
-    private AiContext _made = null!;
-
-    public static T Wrap(T inner, AiContext? made = null)
+    public static T Wrap(T inner)
     {
         var proxy = Create<T, ContextProxy<T>>();
-        var self = (ContextProxy<T>)(object)proxy;
-        self._inner = inner;
-        self._made = AiContext.Capture(made);
+        ((ContextProxy<T>)(object)proxy)._inner = inner;
         return proxy;
     }
 
@@ -39,11 +34,9 @@ internal class ContextProxy<T> : DispatchProxy where T : class
             case "get_Messages" when method.ReturnType == typeof(Beta::IMessageService):
                 return ContextProxy<Beta::IMessageService>.Wrap((Beta::IMessageService)Forward()!);
             case "WithOptions" when method.ReturnType == typeof(T):
-                return Wrap((T)Forward()!, _made);
-            case "Create" when args is [var parameters, CancellationToken token]:
-                return Capture(parameters).Run(Forward, token);
-            case "CreateStreaming" when args is [var parameters, CancellationToken token]:
-                var context = Capture(parameters);
+                return Wrap((T)Forward()!);
+            case "CreateStreaming" when args is [_, CancellationToken token]:
+                var context = AiContext.Capture();
                 return Forward() switch
                 {
                     IAsyncEnumerable<global::Anthropic.Models.Messages.RawMessageStreamEvent> events =>
@@ -51,17 +44,11 @@ internal class ContextProxy<T> : DispatchProxy where T : class
                     IAsyncEnumerable<BetaModels::BetaRawMessageStreamEvent> events => context.Restore(events, token),
                     var other => other,
                 };
+            case "Create" when args is [_, CancellationToken token]:
+                // sent now, in the current context: only the token is remembered
+                return AiContext.Capture().Run(Forward, token);
             default:
                 return Forward();
         }
     }
-
-    // A tool runner sends on its own: it keeps the context it was made in. Anything else is a call of the
-    // application, a thread's Send included, so what is current wins.
-    private AiContext Capture(object? parameters) => AiContext.Capture(_made,
-        preferMade: parameters is BetaModels::MessageCreateParams p && FromToolRunner(p.RawHeaderData));
-
-    private static bool FromToolRunner(IReadOnlyDictionary<string, JsonElement> headers) => headers.Any(h =>
-        h.Key.Equals("x-stainless-helper", StringComparison.OrdinalIgnoreCase)
-        && h.Value.ToString().Contains("BetaToolRunner", StringComparison.Ordinal));
 }

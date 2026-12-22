@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace LogTide.SDK.AI.Hooks;
 
 /// <summary>
@@ -19,13 +21,14 @@ internal sealed class TapStream(Stream inner, Exchange exchange) : Stream
     public override int Read(Span<byte> buffer)
     {
         int read;
+        var started = Stopwatch.GetTimestamp();
         try
         {
             read = inner.Read(buffer);
         }
         catch (Exception e)
         {
-            Failed(e, default);
+            Failed(e, default, started);
             throw;
         }
         Seen(buffer[..read], buffer.Length);
@@ -38,13 +41,14 @@ internal sealed class TapStream(Stream inner, Exchange exchange) : Stream
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         int read;
+        var started = Stopwatch.GetTimestamp();
         try
         {
             read = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception e)
         {
-            Failed(e, cancellationToken);
+            Failed(e, cancellationToken, started);
             throw;
         }
         Seen(buffer.Span[..read], buffer.Length);
@@ -57,11 +61,13 @@ internal sealed class TapStream(Stream inner, Exchange exchange) : Stream
         else if (asked > 0) exchange.Complete();
     }
 
-    private void Failed(Exception error, CancellationToken token)
+    private void Failed(Exception error, CancellationToken token, long started)
     {
         // the token of the call tells a caller's cancellation from a timeout of the client's own
-        var caller = AiContext.CallerToken;
-        exchange.Fail(error, (caller ?? token).IsCancellationRequested);
+        var cancelled = AiContext.CallerToken is { } caller
+            ? caller.IsCancellationRequested
+            : token.IsCancellationRequested && !Exchange.TimedOut(started, exchange.IdleTimeout);
+        exchange.Fail(error, cancelled);
     }
 
     protected override void Dispose(bool disposing)

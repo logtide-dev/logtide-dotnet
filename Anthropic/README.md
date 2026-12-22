@@ -15,7 +15,16 @@ await using var logtide = LogTideClient.FromDsn("https://lp_key@api.logtide.dev"
 var anthropic = new AnthropicClient().WithLogTide(logtide);
 ```
 
-The returned client records `Messages` and `Beta.Messages`: plain and streaming calls, raw responses, tool runners, message threads and `AsIChatClient`. Your client is not changed. As with `WithOptions`, the two share one `HttpClient`, so disposing one disposes it for both.
+The returned client records `Messages` and `Beta.Messages`: plain and streaming calls, raw responses, tool runners, message threads and `AsIChatClient`.
+
+A stream keeps the conversation and parent span of the call that made it. A tool runner and a message thread take those of the moment they run or send, so call them inside `LogTideAi.WithConversation`:
+
+```csharp
+await LogTideAi.WithConversation(ticketId, () =>
+    anthropic.Beta.Messages.ToolRunner(parameters, tools).RunUntilDoneAsync());
+```
+
+Nothing is taken when `Messages` is read, so a service or a client can be kept in a field. Your client is not changed. As with `WithOptions`, the two share one `HttpClient`, so disposing one disposes it for both.
 
 `WithLogTide` takes an `AiOptions` (content capture, conversation, provider name, parent scope).
 
@@ -31,7 +40,7 @@ var anthropic = new AnthropicClient
 };
 ```
 
-Added this way, a stream or a tool runner takes the conversation and parent span of the moment its request is sent. The same holds for the clients of the Bedrock, Vertex and Foundry packages, which `WithLogTide` records without replacing their message services.
+Added this way, a stream takes the conversation and parent span of the moment its request is sent. The handler cannot see your cancellation token there, and tells a timeout from a cancellation by how long the wait lasted: if you change `StreamIdleTimeout`, pass the same value as `streamIdleTimeout`. The same holds for the clients of the Bedrock, Vertex and Foundry packages, which `WithLogTide` records without replacing their message services.
 
 ## Retries
 

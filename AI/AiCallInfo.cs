@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using LogTide.SDK.Core;
 
 namespace LogTide.SDK.AI;
@@ -33,6 +34,13 @@ public sealed class AiCallInfo
 
     /// <summary>Only recorded with <see cref="CaptureContent"/>.</summary>
     public IReadOnlyList<AiPart>? SystemInstructions { get; set; }
+
+    /// <summary>
+    /// For integrations that see the request but do not record its content: whether it carries this text.
+    /// It tells the request of an outer recorder from another one.
+    /// </summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public Func<string, bool>? CarriesText { get; set; }
 
     /// <summary>Make the call a child of this scope's span.</summary>
     public LogTideScope? Scope { get; set; }

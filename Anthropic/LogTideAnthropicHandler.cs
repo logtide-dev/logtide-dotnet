@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using Anthropic.Exceptions;
@@ -14,9 +15,12 @@ namespace LogTide.SDK.Anthropic;
 /// <remarks>
 /// It runs inside the client's retry loop, so each attempt is a span and only the one that succeeds
 /// carries tokens. A request is read as it is sent, so a stream or a tool loop takes the conversation
-/// and parent span of that moment unless the client came from <c>WithLogTide</c>.
+/// and parent span of that moment unless the client came from <c>WithLogTide</c>. Added by hand it cannot
+/// see the caller's token: a cancellation is told from a timeout by how long the wait lasted, so pass the
+/// client's <c>StreamIdleTimeout</c> as <paramref name="streamIdleTimeout"/> if you changed it.
 /// </remarks>
-public sealed class LogTideAnthropicHandler(ILogTideClient? logtide, AiOptions? options = null) : DelegatingHandler
+public sealed class LogTideAnthropicHandler(ILogTideClient? logtide, AiOptions? options = null,
+    TimeSpan? streamIdleTimeout = null) : DelegatingHandler
 {
     private readonly AiOptions _options = options ?? new AiOptions();
 
@@ -26,7 +30,10 @@ public sealed class LogTideAnthropicHandler(ILogTideClient? logtide, AiOptions? 
         var exchange = await Begin(request).ConfigureAwait(false);
         if (exchange == null) return await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
 
-        var caller = AiContext.CallerToken ?? cancellationToken;
+        exchange.IdleTimeout = streamIdleTimeout ?? TimeSpan.FromMinutes(5);
+        var caller = AiContext.CallerToken;
+        var limit = Timeout(request);
+        var started = Stopwatch.GetTimestamp();
         HttpResponseMessage response;
         try
         {
@@ -34,12 +41,22 @@ public sealed class LogTideAnthropicHandler(ILogTideClient? logtide, AiOptions? 
         }
         catch (Exception e)
         {
-            exchange.Fail(e, caller.IsCancellationRequested);
+            exchange.Fail(e, caller is { } token
+                ? token.IsCancellationRequested
+                : cancellationToken.IsCancellationRequested && !Exchange.TimedOut(started, limit));
             throw;
         }
         Observe(response, exchange);
         return response;
     }
+
+    // the client states its request timeout in a header
+    private static TimeSpan? Timeout(HttpRequestMessage request) =>
+        request.Headers.TryGetValues("X-Stainless-Timeout", out var values)
+        && double.TryParse(values.FirstOrDefault(), NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds)
+        && seconds is > 0 and < 1_000_000
+            ? TimeSpan.FromSeconds(seconds)
+            : null;
 
     private async Task<Exchange?> Begin(HttpRequestMessage request)
     {

@@ -10,10 +10,25 @@ internal sealed record AiParent(string TraceId, string? SpanId, bool? Sampled, s
 
 internal sealed record Ambient(string? ConversationId, AiParent? Parent, AiClaim? Claim, CancellationToken? Caller);
 
-/// <summary>Set by the call that a provider hook records inside an outer one.</summary>
-internal sealed class AiClaim
+/// <summary>
+/// The request an outer recorder is following. A call recorded inside takes it over only when it is that
+/// request: the same operation, the same text, and not made by a tool.
+/// </summary>
+internal sealed class AiClaim(string operation, string? text, Func<object?>? toolExecution)
 {
+    private readonly object? _execution = toolExecution?.Invoke();
+
     public volatile bool Taken;
+
+    /// <summary>Whether the latest call that took the request over failed.</summary>
+    public volatile bool Failed;
+
+    public bool IsSameRequest(string other, AiCallInfo info)
+    {
+        if (other != operation || !ReferenceEquals(toolExecution?.Invoke(), _execution)) return false;
+        return text == null || info.CarriesText?.Invoke(text) == true
+            || info.InputMessages?.Any(m => m?.Parts.Any(p => p?.Holds(text) == true) == true) == true;
+    }
 }
 
 /// <summary>
@@ -39,21 +54,13 @@ public sealed class AiContext
 
     internal static Ambient? Ambient => Current.Value;
 
-    /// <summary>
-    /// The context of now. <paramref name="made"/> is that of the object being used (a service, a
-    /// client), and fills what now does not say. With <paramref name="preferMade"/> it wins instead: for
-    /// requests that a helper of the object sends on its own.
-    /// </summary>
-    public static AiContext Capture(AiContext? made = null, bool preferMade = false)
+    /// <summary>The context of now, to be taken when the application makes a call, never earlier.</summary>
+    public static AiContext Capture()
     {
         try
         {
             var ambient = Current.Value;
-            var conversation = ambient?.ConversationId;
-            var parent = ambient?.Parent ?? ParentOf(null);
-            return preferMade
-                ? new AiContext(made?._conversationId ?? conversation, made?._parent ?? parent)
-                : new AiContext(conversation ?? made?._conversationId, parent ?? made?._parent);
+            return new AiContext(ambient?.ConversationId, ambient?.Parent ?? ParentOf(null));
         }
         catch
         {
@@ -66,20 +73,27 @@ public sealed class AiContext
         In(new Ambient(_conversationId ?? Current.Value?.ConversationId, _parent ?? Current.Value?.Parent,
             Current.Value?.Claim, caller ?? CallerToken), action);
 
-    /// <summary>Every step of the enumeration, and its disposal, runs in this context.</summary>
-    public async IAsyncEnumerable<T> Restore<T>(IAsyncEnumerable<T> source, CancellationToken caller = default,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Every step of the enumeration, and its disposal, runs in this context. An object that is kept and
+    /// enumerated again sends a new request, which belongs to the context of that moment.
+    /// </summary>
+    public IAsyncEnumerable<T> Restore<T>(IAsyncEnumerable<T> source, CancellationToken caller = default) =>
+        Restore(source, caller, new StrongBox<int>(), default);
+
+    private async IAsyncEnumerable<T> Restore<T>(IAsyncEnumerable<T> source, CancellationToken caller,
+        StrongBox<int> used, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
+        var context = Interlocked.Exchange(ref used.Value, 1) == 0 ? this : Capture();
         var token = cancellationToken.CanBeCanceled ? cancellationToken : caller;
-        var enumerator = Run(() => source.GetAsyncEnumerator(cancellationToken), token);
+        var enumerator = context.Run(() => source.GetAsyncEnumerator(cancellationToken), token);
         try
         {
-            while (await Run(() => enumerator.MoveNextAsync(), token).ConfigureAwait(false))
+            while (await context.Run(() => enumerator.MoveNextAsync(), token).ConfigureAwait(false))
                 yield return enumerator.Current;
         }
         finally
         {
-            await Run(() => enumerator.DisposeAsync(), token).ConfigureAwait(false);
+            await context.Run(() => enumerator.DisposeAsync(), token).ConfigureAwait(false);
         }
     }
 
@@ -97,6 +111,8 @@ public sealed class AiContext
             Run(() => { enumerator.Dispose(); return true; }, caller);
         }
     }
+
+    internal static void Set(Ambient? value) => Current.Value = value;
 
     internal static T In<T>(Ambient? value, Func<T> action)
     {

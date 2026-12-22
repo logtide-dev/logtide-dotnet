@@ -33,7 +33,7 @@ public static class LogTideAnthropicExtensions
 
         var recorded = client.WithOptions(o =>
         {
-            o.Handlers = [new LogTideAnthropicHandler(logtide, ai)];
+            o.Handlers = [new LogTideAnthropicHandler(logtide, ai, client.StreamIdleTimeout)];
             if (!keepClientTelemetry) o.OpenTelemetry = false;
             return o;
         });
@@ -52,5 +52,5 @@ public static class LogTideAnthropicExtensions
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static IAnthropicClient KeepContext(IAnthropicClient client) => new ContextClient(client, null);
+    private static IAnthropicClient KeepContext(IAnthropicClient client) => new ContextClient(client);
 }

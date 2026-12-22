@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using LogTide.SDK.AI;
 using LogTide.SDK.Core;
@@ -36,8 +37,8 @@ internal sealed class RecordedChatClient(IChatClient inner, ILogTideClient logti
         ChatResponse response;
         try
         {
-            response = await call.Cover(() => base.GetResponseAsync(messages, chatOptions, cancellationToken))
-                .ConfigureAwait(false);
+            response = await call.Cover(() => base.GetResponseAsync(messages, chatOptions, cancellationToken),
+                RequestText(messages), ToolExecution).ConfigureAwait(false);
         }
         catch (Exception e)
         {
@@ -65,8 +66,24 @@ internal sealed class RecordedChatClient(IChatClient inner, ILogTideClient logti
         var token = linked?.Token ?? (cancellationToken.CanBeCanceled ? cancellationToken : callToken);
         messages = messages as IReadOnlyCollection<ChatMessage> ?? messages.ToList();
         using var call = Start(messages, chatOptions);
+        var text = RequestText(messages);
         var updates = new List<ChatResponseUpdate>();
         IAsyncEnumerator<ChatResponseUpdate>? enumerator = null;
+
+        // with what was received so far, also when the SDK closes before the stream does
+        var recorded = false;
+        void Collect()
+        {
+            lock (updates)
+            {
+                if (recorded || updates.Count == 0) return;
+                recorded = true;
+                try { Record(call, updates.ToChatResponse()); }
+                catch { /* telemetry never breaks the caller */ }
+            }
+        }
+        call.OnShutdown(Collect);
+
         try
         {
             while (true)
@@ -74,8 +91,10 @@ internal sealed class RecordedChatClient(IChatClient inner, ILogTideClient logti
                 try
                 {
                     enumerator ??= call.Cover(() =>
-                        base.GetStreamingResponseAsync(messages, chatOptions, token).GetAsyncEnumerator(token));
-                    if (!await call.Cover(() => enumerator.MoveNextAsync()).ConfigureAwait(false)) break;
+                        base.GetStreamingResponseAsync(messages, chatOptions, token).GetAsyncEnumerator(token),
+                        text, ToolExecution);
+                    if (!await call.Cover(() => enumerator.MoveNextAsync(), text, ToolExecution).ConfigureAwait(false))
+                        break;
                 }
                 catch (Exception e)
                 {
@@ -83,18 +102,17 @@ internal sealed class RecordedChatClient(IChatClient inner, ILogTideClient logti
                     if (!token.IsCancellationRequested) call.RecordError(e);
                     throw;
                 }
-                if (call.IsRecording) updates.Add(enumerator.Current);
+                if (call.IsRecording)
+                {
+                    lock (updates) updates.Add(enumerator.Current);
+                    call.MarkReceived();
+                }
                 yield return enumerator.Current;
             }
         }
         finally
         {
-            // with what was received so far
-            if (updates.Count > 0)
-            {
-                try { Record(call, updates.ToChatResponse()); }
-                catch { /* telemetry never breaks the caller */ }
-            }
+            Collect();
             if (enumerator != null) await enumerator.DisposeAsync().ConfigureAwait(false);
         }
     }
@@ -112,13 +130,15 @@ internal sealed class RecordedChatClient(IChatClient inner, ILogTideClient logti
             ConversationId = LogTideAi.CurrentConversationId ?? options.ConversationId ?? chatOptions?.ConversationId,
             CaptureContent = options.CaptureContent,
             Scope = options.Scope,
+            // for a second recorder further up
+            CarriesText = text => messages.Any(m => m.Contents.OfType<TextContent>().Any(t => t.Text == text)),
         });
         if (!call.CaptureContent) return call;
         try
         {
             call.RecordInput(
                 string.IsNullOrEmpty(chatOptions?.Instructions) ? null : [AiPart.Text(chatOptions.Instructions)],
-                messages.Select(Message).ToList());
+                messages.Select(SafeMessage).OfType<AiMessage>().ToList());
         }
         catch { /* telemetry never breaks the caller */ }
         return call;
@@ -155,6 +175,33 @@ internal sealed class RecordedChatClient(IChatClient inner, ILogTideClient logti
             });
         }
         catch { /* telemetry never breaks the caller */ }
+    }
+
+    // the tool that FunctionInvokingChatClient is running now, read by name: it is not in the abstractions
+    private static readonly PropertyInfo? Invocation = System.Type
+        .GetType("Microsoft.Extensions.AI.FunctionInvokingChatClient, Microsoft.Extensions.AI")?
+        .GetProperty("CurrentContext", BindingFlags.Public | BindingFlags.Static);
+
+    private static object? ToolExecution() => Invocation?.GetValue(null);
+
+    // what a request further down must carry to be this one
+    private static string? RequestText(IEnumerable<ChatMessage> messages)
+    {
+        try
+        {
+            return messages.SelectMany(m => m.Contents).OfType<TextContent>()
+                .LastOrDefault(t => !string.IsNullOrEmpty(t.Text))?.Text;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static AiMessage? SafeMessage(ChatMessage message)
+    {
+        try { return Message(message); }
+        catch { return null; }
     }
 
     private static AiMessage Message(ChatMessage message) =>

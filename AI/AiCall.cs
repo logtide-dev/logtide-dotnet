@@ -1,4 +1,6 @@
 using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using LogTide.SDK.Core;
 using LogTide.SDK.Tracing;
 
@@ -12,6 +14,9 @@ public sealed class AiCall : IDisposable
 {
     private const int MaxOpen = 1000;
     private static readonly LinkedList<AiCall> Open = new();
+    private static readonly ConditionalWeakTable<ILogTideClient, object> Clients = new();
+
+    static AiCall() => AppDomain.CurrentDomain.ProcessExit += (_, _) => AtExit();
 
     private readonly object _gate = new();
     private readonly ILogTideClient? _client;
@@ -19,7 +24,12 @@ public sealed class AiCall : IDisposable
     private LinkedListNode<AiCall>? _node;
     private bool _failed;
     private bool _ended;
+    private readonly string _operation = "";
     private AiClaim? _claim;
+    private AiClaim? _covers;
+    private (Ambient Before, Ambient Within)? _suspended;
+    private Action? _collect;
+    private long? _lastByte;
 
     /// <summary>Whether content is recorded on this call.</summary>
     public bool CaptureContent { get; }
@@ -31,8 +41,9 @@ public sealed class AiCall : IDisposable
 
     private AiCall() => _ended = true;
 
-    private AiCall(ILogTideClient client, Span span, bool captureContent)
+    private AiCall(ILogTideClient client, Span span, bool captureContent, string operation)
     {
+        _operation = operation;
         _client = client;
         _span = span;
         CaptureContent = captureContent;
@@ -62,10 +73,23 @@ public sealed class AiCall : IDisposable
                     TraceState = parent?.TraceState,
                 });
             if (span == null) return None;
-            // an outer recorder of the same request steps aside for this one
-            if (!tool && ambient?.Claim is { } claim) claim.Taken = true;
-
-            var call = new AiCall(client, span, info.CaptureContent);
+            var call = new AiCall(client, span, info.CaptureContent, operation);
+            if (ambient?.Claim is { } claim)
+            {
+                if (tool)
+                {
+                    // what a tool asks a model is a request of its own
+                    call._suspended = (ambient, ambient with { Claim = null });
+                    AiContext.Set(call._suspended.Value.Within);
+                }
+                else if (claim.IsSameRequest(operation, info))
+                {
+                    // an outer recorder of the same request steps aside for this one
+                    claim.Taken = true;
+                    claim.Failed = false;
+                    call._covers = claim;
+                }
+            }
             call.Set("gen_ai.operation.name", operation);
             call.Set("gen_ai.provider.name", info.Provider);
             call.Set("gen_ai.request.model", info.Model);
@@ -86,15 +110,16 @@ public sealed class AiCall : IDisposable
     }
 
     /// <summary>
-    /// Run <paramref name="action"/> as part of this call, for integrations that wrap another client. If a
-    /// model call is recorded inside, that one is kept and this one is dropped at <see cref="End"/>, so
-    /// a request is never counted twice.
+    /// Run <paramref name="action"/> as part of this call, for integrations that wrap another client. If
+    /// the same request is recorded inside (same operation, carrying <paramref name="requestText"/>, not
+    /// made by a tool), that record is kept and this one is dropped at <see cref="End"/>, unless only this
+    /// one failed. <paramref name="toolExecution"/> returns what identifies the tool being run now.
     /// </summary>
     [EditorBrowsable(EditorBrowsableState.Advanced)]
-    public T Cover<T>(Func<T> action)
+    public T Cover<T>(Func<T> action, string? requestText = null, Func<object?>? toolExecution = null)
     {
         if (_span == null) return action();
-        lock (_gate) _claim ??= new AiClaim();
+        lock (_gate) _claim ??= new AiClaim(_operation, requestText, toolExecution);
         var current = AiContext.Ambient;
         return AiContext.In(current == null
             ? new Ambient(null, null, _claim, null)
@@ -110,6 +135,23 @@ public sealed class AiCall : IDisposable
             span.Name = $"{span.Attributes.GetValueOrDefault("gen_ai.operation.name")} {model}";
             span.SetAttribute("gen_ai.request.model", model);
         });
+    }
+
+    /// <summary>For hooks: part of the answer has arrived. A call that does not fail ends there.</summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public void MarkReceived()
+    {
+        lock (_gate) _lastByte = Stopwatch.GetTimestamp();
+    }
+
+    /// <summary>
+    /// For hooks that collect an answer: <paramref name="collect"/> records what has arrived when the SDK
+    /// is closed, or the process ends, with the call still open.
+    /// </summary>
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public void OnShutdown(Action collect)
+    {
+        lock (_gate) _collect = collect;
     }
 
     /// <summary>For hooks that see each attempt: how many times the request was sent before.</summary>
@@ -167,7 +209,7 @@ public sealed class AiCall : IDisposable
         {
             var type = error.GetType().Name;
             string? message = null, stack = null;
-            if (CaptureContent)
+            if (Quotes)
             {
                 Safe(() => message = error.Message);
                 Safe(() => stack = error.ToString());
@@ -178,12 +220,13 @@ public sealed class AiCall : IDisposable
 
     /// <summary>Mark the call failed. <paramref name="message"/> is dropped without content capture.</summary>
     public void RecordError(string errorType, string? message = null, int? httpStatus = null) =>
-        Do(_ => Fail(errorType, CaptureContent ? message : null, httpStatus, null));
+        Do(_ => Fail(errorType, Quotes ? message : null, httpStatus, null));
 
     /// <summary>Finish the span. Later calls on the handle do nothing.</summary>
     public void End()
     {
-        if (_claim is { Taken: true })
+        Resume();
+        if (_claim is { Taken: true } claim && (!_failed || claim.Failed))
         {
             Discard();
             return;
@@ -194,7 +237,12 @@ public sealed class AiCall : IDisposable
             _ended = true;
         }
         Unregister();
-        Safe(() => _client!.FinishSpan(_span!, _failed ? SpanStatus.Error : SpanStatus.Ok));
+        Safe(() =>
+        {
+            // an abandoned answer ends when its last byte came, not when somebody gave up on it
+            if (!_failed) _span!.LastByteTimestamp = _lastByte;
+            _client!.FinishSpan(_span!, _failed ? SpanStatus.Error : SpanStatus.Ok);
+        });
     }
 
     public void Dispose() => End();
@@ -220,12 +268,44 @@ public sealed class AiCall : IDisposable
         if (status != null) _span!.SetAttribute("http.response.status_code", (long)status.Value);
         if (_failed) return;
         _failed = true;
+        if (_covers != null) _covers.Failed = true;
         _span!.SetAttribute("error.type", type);
         var attributes = new Dictionary<string, object?> { ["exception.type"] = type };
         if (!string.IsNullOrEmpty(message)) attributes["exception.message"] = message = AiContent.Clamp(message);
         if (!string.IsNullOrEmpty(stack)) attributes["exception.stacktrace"] = AiContent.Clamp(stack);
         _span.AddEvent("exception", attributes);
         _span.SetStatus(SpanStatus.Error, string.IsNullOrEmpty(message) ? type : message);
+    }
+
+    // embedding input is never recorded, not even through a message that quotes it
+    private bool Quotes => CaptureContent && _operation != "embeddings";
+
+    private void Resume()
+    {
+        if (_suspended is { } s && ReferenceEquals(AiContext.Ambient, s.Within)) AiContext.Set(s.Before);
+    }
+
+    /// <summary>End what is still open with what it has, the newest first so that outer records see it.</summary>
+    internal static void CloseOpen(Func<Span, bool> mine)
+    {
+        AiCall[] open;
+        lock (Open) open = Open.Reverse().ToArray();
+        foreach (var call in open)
+        {
+            if (!mine(call._span!)) continue;
+            Action? collect;
+            lock (call._gate) collect = call._collect;
+            if (collect != null) Safe(collect);
+            call.End();
+        }
+    }
+
+    // an application that ends without closing the SDK still sends what its calls had received
+    private static void AtExit()
+    {
+        Safe(() => CloseOpen(_ => true));
+        foreach (var (client, _) in Clients)
+            Safe(() => client.FlushAsync().Wait(TimeSpan.FromSeconds(2)));
     }
 
     private static int? Status(Exception error)
@@ -262,6 +342,7 @@ public sealed class AiCall : IDisposable
     // A call nobody ends (a stream never read, a response never looked at) must not stay for ever.
     private void Register()
     {
+        Clients.AddOrUpdate(_client!, "");
         AiCall? oldest = null;
         lock (Open)
         {

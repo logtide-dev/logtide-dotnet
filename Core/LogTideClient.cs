@@ -440,9 +440,17 @@ public sealed class LogTideClient : ILogTideClient
         return frames;
     }
 
+    // calls to models that are still open are sent with what they have
+    private void CloseAiCalls()
+    {
+        try { AI.AiCall.CloseOpen(_spanManager.Owns); }
+        catch { /* telemetry never breaks the host */ }
+    }
+
     public void Dispose()
     {
         if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0) return;
+        CloseAiCalls();
         foreach (var i in _options.Integrations) i.Teardown();
         _transport.Dispose();
         if (_ownsHttpClient) _queryHttpClient.Dispose();
@@ -451,6 +459,7 @@ public sealed class LogTideClient : ILogTideClient
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0) return;
+        CloseAiCalls();
         foreach (var i in _options.Integrations) i.Teardown();
         await _transport.DisposeAsync().ConfigureAwait(false);
         if (_ownsHttpClient) _queryHttpClient.Dispose();

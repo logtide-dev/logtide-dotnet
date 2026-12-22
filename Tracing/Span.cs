@@ -106,11 +106,14 @@ public sealed class Span
         }
     }
 
+    /// <summary>When set, the span ends then and not when it is finished.</summary>
+    internal long? LastByteTimestamp { get; set; }
+
     public void Finish(SpanStatus status = SpanStatus.Ok)
     {
         // an error recorded earlier (RecordException, SetStatus) is not downgraded by the default status
         if (!(Status == SpanStatus.Error && status == SpanStatus.Ok)) Status = status;
-        var elapsedTicks = (long)((Stopwatch.GetTimestamp() - _startTimestamp) * (10_000_000.0 / Stopwatch.Frequency));
+        var elapsedTicks = (long)(((LastByteTimestamp ?? Stopwatch.GetTimestamp()) - _startTimestamp) * (10_000_000.0 / Stopwatch.Frequency));
         EndTime = StartTime.AddTicks(Math.Max(0, elapsedTicks));
     }
 

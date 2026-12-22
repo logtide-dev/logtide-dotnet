@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Nodes;
 using LogTide.SDK.Core;
@@ -27,6 +28,9 @@ internal sealed class Exchange
 
     public bool Streaming { get; private set; }
 
+    /// <summary>The silence after which the client gives up on a stream, when the hook knows it.</summary>
+    public TimeSpan? IdleTimeout { get; set; }
+
     private Exchange(ProviderApi api, AiCall call)
     {
         _api = api;
@@ -49,11 +53,13 @@ internal sealed class Exchange
             ConversationId = LogTideAi.CurrentConversationId ?? options.ConversationId
                 ?? (body == null ? null : api.Conversation(body)),
             CaptureContent = options.CaptureContent,
+            CarriesText = body == null ? null : body.Carries,
             Scope = options.Scope,
         });
         if (!call.IsRecording) return null;
 
         var exchange = new Exchange(api, call) { Streaming = body.Flag("stream") };
+        call.OnShutdown(exchange.Complete);
         if (call.CaptureContent && body != null)
             Guard(() => api.Request(call, body));
         return exchange;
@@ -85,6 +91,7 @@ internal sealed class Exchange
         lock (_gate)
         {
             if (_done) return;
+            _call.MarkReceived();
             try
             {
                 if (_body == null) Events(data);
@@ -103,9 +110,14 @@ internal sealed class Exchange
         lock (_gate)
         {
             if (_done) return;
-            if (_status != null) Data(body);
-            else if (Json.Parse(body) is { } data) Guard(() => _api.Response(_call, data));
-            _body = null;
+            _call.MarkReceived();
+            // an error is read by Finish, from the body as it is
+            if (_status != null) _body!.Write(body);
+            else
+            {
+                if (Json.Parse(body) is { } data) Guard(() => _api.Response(_call, data));
+                _body = null;
+            }
             Finish(null);
         }
     }
@@ -202,6 +214,12 @@ internal sealed class Exchange
     /// <summary>A failure the provider put inside a successful response.</summary>
     private void Reported(JsonObject failure) =>
         _call.RecordError(ProviderApi.ErrorCode(failure.Str("code"), failure.Str("type")), failure.Str("message"));
+
+    /// <summary>Whether a wait that began at <paramref name="started"/> lasted as long as a timer of the client.</summary>
+    public static bool TimedOut(long started, TimeSpan? limit) =>
+        limit is { } l && l > TimeSpan.Zero
+        // timers may fire a little early
+        && Stopwatch.GetElapsedTime(started) >= l - TimeSpan.FromMilliseconds(50);
 
     public static void Guard(Action action)
     {

@@ -1,7 +1,6 @@
 using Anthropic;
 using Anthropic.Core;
 using Anthropic.Services;
-using LogTide.SDK.AI;
 
 namespace LogTide.SDK.Anthropic;
 
@@ -9,7 +8,7 @@ namespace LogTide.SDK.Anthropic;
 /// The recorded client, whose message services keep the context of the application's calls. Written out
 /// because a generated proxy cannot implement <c>init</c> accessors.
 /// </summary>
-internal sealed class ContextClient(IAnthropicClient inner, AiContext? made) : IAnthropicClient
+internal sealed class ContextClient(IAnthropicClient inner) : IAnthropicClient
 {
     public HttpClient HttpClient { get => inner.HttpClient; init => throw Fixed(); }
     public IReadOnlyList<DelegatingHandler> Handlers { get => inner.Handlers; init => throw Fixed(); }
@@ -30,11 +29,11 @@ internal sealed class ContextClient(IAnthropicClient inner, AiContext? made) : I
     public IUserProfileService UserProfiles => inner.UserProfiles;
     public IOrganizationService Organization => inner.Organization;
 
-    public IMessageService Messages => ContextProxy<IMessageService>.Wrap(inner.Messages, made);
-    public IBetaService Beta => ContextProxy<IBetaService>.Wrap(inner.Beta, made);
+    public IMessageService Messages => ContextProxy<IMessageService>.Wrap(inner.Messages);
+    public IBetaService Beta => ContextProxy<IBetaService>.Wrap(inner.Beta);
 
     public IAnthropicClient WithOptions(Func<ClientOptions, ClientOptions> modifier) =>
-        new ContextClient(inner.WithOptions(modifier), made);
+        new ContextClient(inner.WithOptions(modifier));
 
     public void Dispose() => inner.Dispose();
 
