@@ -451,7 +451,7 @@ public sealed class AnthropicTests : IAsyncLifetime
         Run = (_, _) => Task.FromResult<BetaToolResultBlockParamContent>(result?.Invoke() ?? "shipped"),
     };
 
-    [Theory] // A06, A15: a tool runner, made in a conversation and read outside it
+    [Theory] // A06, A15: a tool runner, in a conversation and under a span
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
@@ -462,31 +462,20 @@ public sealed class AnthropicTests : IAsyncLifetime
         _server.Replies.Enqueue(fails ? BadRequest : streaming ? Streamed() : Reply.Json(Message()));
         var client = Client();
 
-        BetaToolRunner runner;
-        Tracing.Span parent;
-        using (LogTideScope.Create())
+        using var scope = LogTideScope.Create();
+        var parent = _server.LogTide.StartSpan("request");
+        Task Run() => LogTideAi.WithConversation("conv", async () =>
         {
-            parent = _server.LogTide.StartSpan("request");
-            runner = LogTideAi.WithConversation("conv", () => client.Beta.Messages.ToolRunner(BetaAsk(), [Tool()]));
-            _server.LogTide.FinishSpan(parent);
-        }
-
-        async Task Run()
-        {
-            using var other = LogTideScope.Create();
-            var otherSpan = _server.LogTide.StartSpan("elsewhere");
-            try
-            {
-                if (streaming)
-                    await foreach (var turn in runner.Streaming()) await Count(turn);
-                else
-                    await runner.RunUntilDoneAsync();
-            }
-            finally { _server.LogTide.FinishSpan(otherSpan); }
-        }
+            var runner = client.Beta.Messages.ToolRunner(BetaAsk(), [Tool()]);
+            if (streaming)
+                await foreach (var turn in runner.Streaming()) await Count(turn);
+            else
+                await runner.RunUntilDoneAsync();
+        });
 
         if (fails) await Assert.ThrowsAnyAsync<AnthropicApiException>(Run);
         else await Run();
+        _server.LogTide.FinishSpan(parent);
 
         var spans = (await _server.Spans()).Where(s => s.Name.StartsWith("chat")).ToList();
         Assert.Equal(2, spans.Count);
@@ -507,14 +496,15 @@ public sealed class AnthropicTests : IAsyncLifetime
     {
         _server.Replies.Enqueue(fails ? BadRequest : streaming ? Streamed() : Reply.Json(Message()));
         var client = Client();
-        var thread = LogTideAi.WithConversation("conv", () => client.Beta.Messages.Thread(new ThreadCreateParams
+        var thread = client.Beta.Messages.Thread(new ThreadCreateParams
         {
             Model = "claude-test",
             MaxTokens = 64,
             Messages = [new BetaUserMessageParam { Content = "hi" }],
-        }));
+        });
 
-        Task Send() => streaming ? Count(thread.SendStreaming()) : thread.Send();
+        Task Send() => LogTideAi.WithConversation("conv", () =>
+            streaming ? Count(thread.SendStreaming()) : (Task)thread.Send());
         if (fails) await Assert.ThrowsAnyAsync<AnthropicApiException>(Send);
         else await Send();
 
@@ -524,7 +514,7 @@ public sealed class AnthropicTests : IAsyncLifetime
         if (!fails) AssertChat(span);
     }
 
-    [Fact] // a thread takes the conversation of the send, or else the one it was made in
+    [Fact] // a thread sends in the conversation of the send
     public async Task AThreadSendsInTheCurrentConversation()
     {
         _server.Handler = _ => Reply.Json(Message());
@@ -539,7 +529,7 @@ public sealed class AnthropicTests : IAsyncLifetime
         thread.Append(new BetaUserMessageParam { Content = "again" });
         await LogTideAi.WithConversation("sent", () => thread.Send());
         var ids = (await _server.Spans()).Select(s => (string)s["gen_ai.conversation.id"]!).ToList();
-        Assert.Equal(["made", "sent"], ids);
+        Assert.Equal([null!, "sent"], ids);
     }
 
     [Fact] // A15: the client's own IChatClient, and the typed helpers

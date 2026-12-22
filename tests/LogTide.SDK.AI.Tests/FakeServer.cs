@@ -104,6 +104,13 @@ public sealed class FakeServer : IAsyncDisposable
     public async Task<List<ExportedSpan>> Spans()
     {
         await LogTide.FlushAsync();
+        return await ExportedSpans();
+    }
+
+    /// <summary>What has arrived, without asking the client to send anything.</summary>
+    public async Task<List<ExportedSpan>> ExportedSpans()
+    {
+        await Task.Yield();
         var spans = new List<ExportedSpan>();
         foreach (var payload in _exports)
         {
@@ -131,7 +138,14 @@ public sealed class FakeServer : IAsyncDisposable
 public sealed record ExportedSpan(string Name, int Kind, string TraceId, string SpanId, string? ParentSpanId,
     int Status, Dictionary<string, object> Attributes, List<string> Events)
 {
-    public static ExportedSpan Parse(JsonElement s) => new(
+    public DateTimeOffset End { get; init; }
+
+    public static ExportedSpan Parse(JsonElement s) => Fields(s) with
+    {
+        End = DateTimeOffset.UnixEpoch.AddTicks(long.Parse(s.GetProperty("endTimeUnixNano").GetString()!) / 100),
+    };
+
+    private static ExportedSpan Fields(JsonElement s) => new(
         s.GetProperty("name").GetString()!,
         s.GetProperty("kind").GetInt32(),
         s.GetProperty("traceId").GetString()!,

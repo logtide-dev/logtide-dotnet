@@ -26,6 +26,7 @@
     <Compile Remove="LogTide.SDK.Serilog.Tests\**" />
     <Compile Remove="LogTide.SDK.OpenTelemetry.Tests\**" />
     <Compile Remove="LogTide.SDK.AI.Tests\**" />
+    <Compile Remove="LogTide.SDK.AI.ExitProbe\**" />
   </ItemGroup>
 
   <ItemGroup>

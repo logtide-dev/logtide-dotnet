@@ -24,5 +24,6 @@
     <ProjectReference Include="..\..\OpenAI\LogTide.SDK.OpenAI.csproj" />
     <ProjectReference Include="..\..\Anthropic\LogTide.SDK.Anthropic.csproj" />
     <ProjectReference Include="..\..\ExtensionsAI\LogTide.SDK.Extensions.AI.csproj" />
+    <ProjectReference Include="..\LogTide.SDK.AI.ExitProbe\LogTide.SDK.AI.ExitProbe.csproj" />
   </ItemGroup>
 </Project>
