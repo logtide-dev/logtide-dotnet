@@ -10,7 +10,7 @@ internal static class OpenAiContent
     public static IEnumerable<AiPart> Parts(JsonNode? content) => content switch
     {
         JsonValue v when v.TryGetValue<string>(out var s) => Text(s),
-        JsonArray a => a.OfType<JsonObject>().SelectMany(Part),
+        JsonArray a => a.OfType<JsonObject>().Each(b => Part(b).ToList()).SelectMany(p => p),
         _ => [],
     };
 
@@ -65,7 +65,7 @@ internal sealed class ChatCompletionsApi : ProviderApi
     public static readonly ChatCompletionsApi Instance = new();
 
     public override void Request(AiCall call, JsonObject body) =>
-        call.RecordInput(null, body.Items("messages").Select(Message).ToList());
+        call.RecordInput(null, body.Items("messages").Each(Message).ToList());
 
     private static AiMessage Message(JsonObject message)
     {
@@ -200,7 +200,7 @@ internal sealed class ResponsesApi : ProviderApi
     {
         var input = body.Str("input") is { } text
             ? [new AiMessage("user", OpenAiContent.Text(text).ToArray())]
-            : body.Items("input").Select(Item).ToList();
+            : body.Items("input").Each(Item).ToList();
         call.RecordInput(OpenAiContent.Text(body.Str("instructions")).ToList(), input);
     }
 

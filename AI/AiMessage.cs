@@ -60,6 +60,8 @@ public sealed class AiPart
     /// <summary>Anything else: only its kind.</summary>
     public static AiPart Other(string type) => new(type);
 
+    internal bool Holds(string text) => Type == "text" && _text == text;
+
     internal JsonObject ToJson()
     {
         var json = new JsonObject { ["type"] = Type };
@@ -71,7 +73,7 @@ public sealed class AiPart
         if (_text != null) json["content"] = _text;
         if (Type == "tool_call") json["arguments"] = AiContent.Value(_value);
         else if (_value is IEnumerable<AiPart> parts)
-            json["response"] = new JsonArray(parts.Select(p => (JsonNode?)p.ToJson()).ToArray());
+            json["response"] = AiContent.Array(parts);
         else if (Type == "tool_call_response") json["response"] = AiContent.Value(_value);
         return json;
     }

@@ -14,12 +14,12 @@ internal sealed class MessagesApi : ProviderApi
 
     public override void Request(AiCall call, JsonObject body) => call.RecordInput(
         Parts(body.At("system")).ToList(),
-        body.Items("messages").Select(m => new AiMessage(m.Str("role") ?? "user", Parts(m.At("content")).ToArray())).ToList());
+        body.Items("messages").Each(m => new AiMessage(m.Str("role") ?? "user", Parts(m.At("content")).ToArray())).ToList());
 
     private static IEnumerable<AiPart> Parts(JsonNode? content) => content switch
     {
         JsonValue v when v.TryGetValue<string>(out var s) && s.Length > 0 => [AiPart.Text(s)],
-        JsonArray a => a.OfType<JsonObject>().SelectMany(Part),
+        JsonArray a => a.OfType<JsonObject>().Each(b => Part(b).ToList()).SelectMany(p => p),
         _ => [],
     };
 

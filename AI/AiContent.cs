@@ -12,18 +12,21 @@ namespace LogTide.SDK.AI;
 internal static class AiContent
 {
     public const int MaxLength = 10_240;
+    public const int MaxDepth = 512;
     private const string Cut = "…[truncated]";
 
     private static readonly JsonSerializerOptions Options = new()
     {
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        MaxDepth = MaxDepth,
         ReferenceHandler = ReferenceHandler.IgnoreCycles,
         Converters = { new BytesConverter(), new MemoryConverter(), new LinkConverter() },
     };
 
     public static string Messages(IReadOnlyList<AiMessage> input)
     {
-        var messages = input.Select(Message).ToList();
+        // one that cannot be written is left out, not the others
+        var messages = input.Select(m => Safe(() => Message(m))).OfType<JsonObject>().ToList();
         var json = Join(messages);
         if (json.Length <= MaxLength) return json;
 
@@ -36,12 +39,21 @@ internal static class AiContent
         if (dropped > 0)
             kept.Insert(0, Message(new AiMessage("system", AiPart.Text($"[{dropped} earlier messages omitted]"))));
         return Shrink(new JsonArray(kept.ToArray<JsonNode?>()), () =>
-            Join([Message(new AiMessage(input[^1].Role, AiPart.Text("[truncated]")))]));
+            Join([Message(new AiMessage(messages[^1]["role"]!.GetValue<string>(), AiPart.Text("[truncated]")))]));
     }
 
     public static string Parts(IReadOnlyList<AiPart> input) =>
-        Shrink(new JsonArray(input.Select(p => (JsonNode?)p.ToJson()).ToArray()),
+        Shrink(Array(input),
             () => new JsonArray(AiPart.Text("[truncated]").ToJson()).ToJsonString(Options));
+
+    public static JsonArray Array(IEnumerable<AiPart> parts) =>
+        new(parts.Select(p => (JsonNode?)Safe(() => p.ToJson())).Where(p => p != null).ToArray());
+
+    private static T? Safe<T>(Func<T> read) where T : class
+    {
+        try { return read(); }
+        catch { return null; }
+    }
 
     /// <summary>Tool arguments or a tool result: text as it is, anything else as JSON.</summary>
     public static string? Text(object? input)
@@ -62,24 +74,22 @@ internal static class AiContent
     /// <summary>Any value as scrubbed JSON; text that holds a JSON object or array is read as such.</summary>
     public static JsonNode? Value(object? input)
     {
-        JsonNode? node;
         try
         {
-            node = input switch
+            return Scrub(input switch
             {
                 null => null,
                 string s => Parse(s),
-                JsonValue v when v.TryGetValue<string>(out var s) => Parse(s),
-                JsonNode n => n.DeepClone(),
+                JsonNode n when n is JsonValue v && v.TryGetValue<string>(out var s) => Parse(s),
+                JsonNode n => n,
                 _ => JsonSerializer.SerializeToNode(input, input.GetType(), Options),
-            };
+            });
         }
         catch
         {
-            // a value that cannot be serialised is not recorded
-            node = null;
+            // a value that cannot be read is not recorded: it could hold anything
+            return null;
         }
-        return Scrub(node);
     }
 
     private static JsonNode? Parse(string text)
@@ -87,7 +97,7 @@ internal static class AiContent
         var start = text.AsSpan().TrimStart();
         if (start.Length > 0 && (start[0] == '{' || start[0] == '['))
         {
-            try { return JsonNode.Parse(text); }
+            try { return JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { MaxDepth = MaxDepth }); }
             catch (JsonException) { }
         }
         return JsonValue.Create(text);
@@ -119,30 +129,41 @@ internal static class AiContent
         {
             "image" or "image_url" or "input_image" => "image",
             "audio" or "input_audio" => "audio",
+            "video" or "video_url" => "video",
             "document" => "document",
-            "file" or "input_file" or "data" => "file",
-            "uri" => "file",
-            "blob" => "file",
+            "file" or "input_file" or "data" or "uri" or "url" or "blob" or "resource" or "resource_link" => "file",
+            // the contents of an embedded resource, as MCP gives them
+            null when String(obj["uri"]) != null
+                && (String(obj["blob"]) != null || (String(obj["text"]) != null && String(obj["mimeType"]) != null)) => "file",
             _ => null,
         };
         if (modality == null) return null;
 
         // only a part that carries something: a plain object may well have type = "document"
         var source = obj["source"] as JsonObject;
+        var resource = obj["resource"] as JsonObject ?? (type is null or "resource" ? obj : null);
         var url = String((obj["image_url"] as JsonObject)?["url"]) ?? String(obj["image_url"])
+            ?? String((obj["video_url"] as JsonObject)?["url"]) ?? String(obj["video_url"])
             ?? String(obj["url"]) ?? String(obj["uri"]) ?? String(obj["file_url"]) ?? String(source?["url"]);
         var data = String(source?["data"]) ?? String((obj["input_audio"] as JsonObject)?["data"])
             ?? String((obj["file"] as JsonObject)?["file_data"]) ?? String(obj["file_data"])
             ?? String(obj["data"]) ?? String(obj["content"]);
+        var mime = String(obj["mime_type"]) ?? String(obj["mimeType"]) ?? String(source?["media_type"])
+            ?? String(resource?["mimeType"]);
         var id = String(obj["file_id"]) ?? String((obj["file"] as JsonObject)?["file_id"]) ?? String(source?["file_id"]);
+        var kind = String(obj["modality"]) ?? modality;
+
+        if (String(resource?["blob"]) is { } blob)
+            return AiPart.Blob(kind, mime, Base64Size(blob)).ToJson();
+        if (resource != null && String(resource["text"]) is { } text && (type == "resource" || type == null))
+            return AiPart.Blob(kind, mime, System.Text.Encoding.UTF8.GetByteCount(text)).ToJson();
+        url ??= String(resource?["uri"]);
         if (url == null && data == null && id == null && source == null) return null;
 
-        var kind = String(obj["modality"]) ?? modality;
         if (url != null)
             return DataUrl(url, kind) ?? AiPart.Uri(kind).ToJson();
         if (data != null)
-            return DataUrl(data, kind)
-                ?? AiPart.Blob(kind, String(obj["mime_type"]) ?? String(source?["media_type"]), Base64Size(data)).ToJson();
+            return DataUrl(data, kind) ?? AiPart.Blob(kind, mime, Base64Size(data)).ToJson();
         return AiPart.File(kind).ToJson();
     }
 
@@ -174,7 +195,7 @@ internal static class AiContent
         var json = new JsonObject
         {
             ["role"] = message.Role,
-            ["parts"] = new JsonArray(message.Parts.Select(p => (JsonNode?)p.ToJson()).ToArray()),
+            ["parts"] = Array(message.Parts),
         };
         if (message.FinishReason != null) json["finish_reason"] = message.FinishReason;
         return json;
