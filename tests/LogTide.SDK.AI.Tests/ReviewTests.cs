@@ -219,6 +219,42 @@ public sealed class ReviewTests : IAsyncLifetime
         Assert.Equal(["first", "second"], (await _server.Spans()).Select(s => (string)s["gen_ai.conversation.id"]!));
     }
 
+    [Fact] // an empty context is a context: the stream does not take that of whoever reads it
+    public async Task AStreamMadeWithNoContextTakesNoneFromItsReader()
+    {
+        _server.Handler = _ => Reply.Events(Chunk, "data: [DONE]\n\n");
+        var stream = Chat().CompleteChatStreamingAsync("hi");
+        Tracing.Span reader;
+        using (LogTideScope.Create())
+        {
+            reader = _server.LogTide.StartSpan("reader");
+            await LogTideAi.WithConversation("reader", () => Count(stream));
+            _server.LogTide.FinishSpan(reader);
+        }
+        var span = (await _server.Spans()).Single(s => s.Name == "chat m");
+        Assert.Null(span["gen_ai.conversation.id"]);
+        Assert.Null(span.ParentSpanId);
+        Assert.NotEqual(reader.TraceId, span.TraceId);
+    }
+
+    [Fact] // a call made while a stream is read, under a span of its own, is a child of that span
+    public async Task ASpanStartedInsideACapturedContextIsTheParent()
+    {
+        _server.Handler = _ => Reply.Json(Completion);
+        var sub = Chat();
+        Tracing.Span? tool = null;
+        var own = new OwnLoop(async () =>
+        {
+            using var scope = LogTideScope.Create();
+            tool = _server.LogTide.StartSpan("tool");
+            await sub.CompleteChatAsync("hi");
+            _server.LogTide.FinishSpan(tool);
+        });
+        await own.WithLogTide(_server.LogTide).GetResponseAsync("other");
+        var span = (await _server.Spans()).Single(s => s.Name == "chat m");
+        Assert.Equal(tool!.SpanId, span.ParentSpanId);
+    }
+
     // 4, A09: resources, links and video at any depth
 
     [Fact]

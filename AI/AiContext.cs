@@ -8,7 +8,12 @@ namespace LogTide.SDK.AI;
 /// <summary>Where a span goes: under another span, or (no span id) at the root of a trace.</summary>
 internal sealed record AiParent(string TraceId, string? SpanId, bool? Sampled, string? TraceState);
 
-internal sealed record Ambient(string? ConversationId, AiParent? Parent, AiClaim? Claim, CancellationToken? Caller);
+/// <summary>
+/// What is current. <see cref="Captured"/>: it is the context of an earlier call, complete even where it
+/// is empty, and <see cref="Surrounding"/> is the parent that was around when it was entered.
+/// </summary>
+internal sealed record Ambient(string? ConversationId, AiParent? Parent, AiClaim? Claim, CancellationToken? Caller,
+    bool Captured = false, AiParent? Surrounding = null);
 
 /// <summary>
 /// The request an outer recorder is following. A call recorded inside takes it over only when it is that
@@ -60,7 +65,7 @@ public sealed class AiContext
         try
         {
             var ambient = Current.Value;
-            return new AiContext(ambient?.ConversationId, ambient?.Parent ?? ParentOf(null));
+            return new AiContext(ambient?.ConversationId, ParentFor(null));
         }
         catch
         {
@@ -68,10 +73,25 @@ public sealed class AiContext
         }
     }
 
-    /// <summary>Run <paramref name="action"/> in this context.</summary>
+    /// <summary>
+    /// Run <paramref name="action"/> in this context, and in this one only: what it lacks is not taken
+    /// from whoever happens to be running it.
+    /// </summary>
     public T Run<T>(Func<T> action, CancellationToken? caller = null) =>
-        In(new Ambient(_conversationId ?? Current.Value?.ConversationId, _parent ?? Current.Value?.Parent,
-            Current.Value?.Claim, caller ?? CallerToken), action);
+        In(new Ambient(_conversationId, _parent, Current.Value?.Claim, caller ?? CallerToken,
+            Captured: true, Surrounding: ParentOf(null)), action);
+
+    /// <summary>
+    /// The parent of a call started now: the scope given, then that of the captured context, unless a
+    /// span was started inside it, then whatever is current.
+    /// </summary>
+    internal static AiParent? ParentFor(LogTideScope? given)
+    {
+        var ambient = Current.Value;
+        if (given?.SpanId != null || ambient is not { Captured: true } || !Equals(ParentOf(null), ambient.Surrounding))
+            return ParentOf(given);
+        return ambient.Parent ?? (given == null ? null : new AiParent(given.TraceId, null, null, null));
+    }
 
     /// <summary>
     /// Every step of the enumeration, and its disposal, runs in this context. An object that is kept and

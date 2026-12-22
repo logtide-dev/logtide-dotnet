@@ -58,9 +58,7 @@ public sealed class AiCall : IDisposable
             var tool = operation == "execute_tool";
             var subject = tool ? info.ToolName : info.Model;
             var ambient = AiContext.Ambient;
-            var parent = info.Scope?.SpanId != null
-                ? AiContext.ParentOf(info.Scope)
-                : ambient?.Parent ?? AiContext.ParentOf(info.Scope);
+            var parent = AiContext.ParentFor(info.Scope);
 
             var span = client.StartSpan(string.IsNullOrEmpty(subject) ? operation : $"{operation} {subject}",
                 new SpanOptions
@@ -304,7 +302,8 @@ public sealed class AiCall : IDisposable
     private static void AtExit()
     {
         Safe(() => CloseOpen(_ => true));
-        foreach (var (client, _) in Clients)
+        // a LogTideClient sends its own; this is for clients that wrap one
+        foreach (var (client, _) in Clients.Where(c => c.Key is not LogTideClient))
             Safe(() => client.FlushAsync().Wait(TimeSpan.FromSeconds(2)));
     }
 
