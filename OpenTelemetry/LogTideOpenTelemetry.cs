@@ -63,6 +63,9 @@ public static class LogTideOpenTelemetry
             .AddService(options.ServiceName, serviceVersion: string.IsNullOrEmpty(options.Release) ? null : options.Release);
         if (!string.IsNullOrEmpty(options.Environment))
             resource.AddAttributes(new[] { new KeyValuePair<string, object>("deployment.environment", options.Environment) });
+        var hostname = options.Hostname ?? System.Environment.MachineName;
+        if (!string.IsNullOrEmpty(hostname))
+            resource.AddAttributes(new[] { new KeyValuePair<string, object>("host.name", hostname) });
 
         builder.SetResourceBuilder(resource);
         builder.SetSampler(new LogTideSampler(options.TracesSampleRate));

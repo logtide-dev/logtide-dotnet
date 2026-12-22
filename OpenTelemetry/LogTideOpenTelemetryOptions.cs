@@ -11,6 +11,12 @@ public sealed class LogTideOpenTelemetryOptions
     /// <summary>DSN such as <c>https://lp_key@logs.example.com</c>. Used when ApiUrl/ApiKey are not set.</summary>
     public string? Dsn { get; set; }
 
+    /// <summary>
+    /// The <c>host.name</c> of the spans. Null, the default, takes the machine's name; an empty string
+    /// sends none.
+    /// </summary>
+    public string? Hostname { get; set; }
+
     /// <summary>Base URL of the LogTide API, without the <c>/v1/otlp/traces</c> path.</summary>
     public string? ApiUrl { get; set; }
 

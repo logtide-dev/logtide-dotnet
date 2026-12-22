@@ -15,6 +15,12 @@ internal static class JsonConfig
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        WriteIndented = false
+        WriteIndented = false,
+        Converters =
+        {
+            new SafeIntegerConverter<long>(), new SafeIntegerConverter<ulong>(), new SafeIntegerConverter<Int128>(),
+            new SafeIntegerConverter<UInt128>(), new SafeIntegerConverter<System.Numerics.BigInteger>(),
+            new TupleConverterFactory(),
+        },
     };
 }

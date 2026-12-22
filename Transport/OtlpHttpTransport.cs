@@ -19,6 +19,7 @@ internal sealed class OtlpHttpTransport : ISpanTransport, IRawTransport
     private readonly string _serviceName;
     private readonly string? _environment;
     private readonly string? _release;
+    private readonly string _hostname;
 
     public OtlpHttpTransport(HttpClient httpClient, ClientOptions options)
     {
@@ -26,6 +27,7 @@ internal sealed class OtlpHttpTransport : ISpanTransport, IRawTransport
         _serviceName = options.ServiceName;
         _environment = options.Environment;
         _release = options.Release;
+        _hostname = options.HostnameOrDefault;
     }
 
     public Task SendSpansAsync(IReadOnlyList<Span> spans, CancellationToken ct = default) =>
@@ -68,6 +70,7 @@ internal sealed class OtlpHttpTransport : ISpanTransport, IRawTransport
             WriteAttribute(w, "service.name", _serviceName);
             if (!string.IsNullOrEmpty(_release)) WriteAttribute(w, "service.version", _release);
             if (!string.IsNullOrEmpty(_environment)) WriteAttribute(w, "deployment.environment", _environment);
+            if (!string.IsNullOrEmpty(_hostname)) WriteAttribute(w, "host.name", _hostname);
             w.WriteEndArray();
             w.WriteEndObject();
 
@@ -179,11 +182,26 @@ internal sealed class OtlpHttpTransport : ISpanTransport, IRawTransport
             case bool b:
                 w.WriteBoolean("boolValue", b);
                 break;
-            case sbyte or byte or short or ushort or int or uint or long:
+            case sbyte or byte or short or ushort or int or uint:
                 w.WriteString("intValue", Convert.ToInt64(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture));
                 break;
-            case ulong u when u <= long.MaxValue:
+            // past 2^53 a reader would round the number
+            case long l when l is > (1L << 53) or < -(1L << 53):
+                w.WriteString("stringValue", l.ToString(CultureInfo.InvariantCulture));
+                break;
+            case long l:
+                w.WriteString("intValue", l.ToString(CultureInfo.InvariantCulture));
+                break;
+            case ulong u when u <= 1UL << 53:
                 w.WriteString("intValue", u.ToString(CultureInfo.InvariantCulture));
+                break;
+            case System.Runtime.CompilerServices.ITuple tuple:
+                w.WriteStartObject("arrayValue");
+                w.WriteStartArray("values");
+                for (var i = 0; i < tuple.Length; i++)
+                    if (tuple[i] is { } part) WriteAnyValue(w, part, depth + 1);
+                w.WriteEndArray();
+                w.WriteEndObject();
                 break;
             case float or double or decimal:
                 var d = Convert.ToDouble(value, CultureInfo.InvariantCulture);

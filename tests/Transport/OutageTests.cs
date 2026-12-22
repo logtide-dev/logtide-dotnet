@@ -319,7 +319,8 @@ public sealed class OutageTests : IAsyncLifetime
         await Until(() => _server.Spans.Count == 2500);
         Assert.Equal(Numbered(0, 2500), _server.Spans);
         Assert.All(_server.Requests, r => Assert.InRange(r.Count, 1, 1000));
-        Assert.Equal(2500, client.GetMetrics().SpansSent);
+        // the server has them before the client has read its answer
+        await Until(() => client.GetMetrics().SpansSent == 2500);
 
         _server.Refuse = body => body.Contains("poison") ? 400 : 0;
         client.FinishSpan(client.StartSpan("good"));

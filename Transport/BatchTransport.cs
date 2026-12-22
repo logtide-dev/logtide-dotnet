@@ -16,6 +16,7 @@ internal sealed class BatchTransport : IDisposable, IAsyncDisposable
     private readonly object _metricsLock = new();
     private readonly Queue<double> _latency = new();
     private ClientMetrics _metrics = new();
+    private int _warnedAuth;
     private int _disposed; // 0 = not disposed, 1 = disposed; accessed via Interlocked
 
     public BatchTransport(ILogTransport logTransport, ISpanTransport? spanTransport, ClientOptions options,
@@ -141,5 +142,12 @@ internal sealed class BatchTransport : IDisposable, IAsyncDisposable
         public void Failed() => owner.Count(m => m.Errors++);
         public void Retried() => owner.Count(m => m.Retries++);
         public void BreakerOpened() => owner.Count(m => m.CircuitBreakerTrips++);
+
+        // once for the client, whether logs or spans met it
+        public void KeyRefused(int status)
+        {
+            if (Interlocked.Exchange(ref owner._warnedAuth, 1) == 0 && owner._options.Debug)
+                Console.WriteLine($"[LogTide] The API key was refused (HTTP {status}), dropping");
+        }
     }
 }

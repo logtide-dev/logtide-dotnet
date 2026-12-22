@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections;
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using LogTide.SDK.Core;
 using LogTide.SDK.Internal;
@@ -23,16 +24,18 @@ internal static class WireFormat
         try
         {
             var wire = SerializableLogEntry.FromLogEntry(entry);
+            byte[] json;
             try
             {
-                return JsonSerializer.SerializeToUtf8Bytes(wire, JsonConfig.Options);
+                json = JsonSerializer.SerializeToUtf8Bytes(wire, JsonConfig.Options);
             }
             catch
             {
                 // a cycle, or a value JSON has no form for
                 wire.Metadata = wire.Metadata == null ? null : (Dictionary<string, object?>?)Safe(wire.Metadata, new(ReferenceEqualityComparer.Instance), 0);
-                return JsonSerializer.SerializeToUtf8Bytes(wire, JsonConfig.Options);
+                json = JsonSerializer.SerializeToUtf8Bytes(wire, JsonConfig.Options);
             }
+            return EntryTrimmer.Trim(json);
         }
         catch
         {
@@ -46,17 +49,20 @@ internal static class WireFormat
         {
             switch (value)
             {
+                // the serialiser's converters write large integers as strings
                 case null or string or bool or char or byte or sbyte or short or ushort or int or uint or long or ulong
-                    or decimal:
+                    or decimal or BigInteger:
                     return value;
                 case float f when float.IsFinite(f):
                     return f;
                 case double d when double.IsFinite(d):
                     return d;
-                case float or double or BigInteger:
+                case float or double:
                     return Convert.ToString(value, CultureInfo.InvariantCulture);
                 case Exception e:
                     return LogTideClient.SerializeException(e);
+                case ITuple tuple:
+                    return Enumerable.Range(0, tuple.Length).Select(i => Safe(tuple[i], open, depth + 1)).ToList();
                 case IDictionary or IEnumerable<KeyValuePair<string, object?>> or IEnumerable:
                     if (depth >= MaxDepth || !open.Add(value)) return "[circular]";
                     try

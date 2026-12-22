@@ -14,6 +14,8 @@ public sealed class LogTideClient : ILogTideClient
 {
     private readonly ClientOptions _options;
     private readonly BatchTransport _transport;
+    private string? _hostnameValue;
+    private string HostName => _hostnameValue ??= _options.HostnameOrDefault;
     private readonly SpanManager _spanManager = new();
     private readonly HttpClient _queryHttpClient;
     private readonly bool _ownsHttpClient;
@@ -106,6 +108,13 @@ public sealed class LogTideClient : ILogTideClient
         if (string.IsNullOrEmpty(entry.SessionId))
             entry.SessionId = scope?.SessionId;
 
+        // a copy: the caller's dictionary may be used again, in another request
+        entry.Metadata = new Dictionary<string, object?>(entry.Metadata);
+        if (scope != null) AddScopeData(entry.Metadata, scope);
+
+        entry.Hostname ??= HostName;
+        if (!string.IsNullOrEmpty(entry.Hostname)) entry.Metadata.TryAdd("hostname", entry.Hostname);
+
         if (scope != null)
         {
             var crumbs = scope.GetBreadcrumbs();
@@ -155,6 +164,28 @@ public sealed class LogTideClient : ILogTideClient
             // correlation is best effort
         }
         return (null, null);
+    }
+
+    // 003 §6 and 004 §4: the entry's own user wins, the scope's tags win over the entry's
+    private static void AddScopeData(Dictionary<string, object?> metadata, LogTideScope scope)
+    {
+        if (scope.User is { } user) metadata.TryAdd("user", user);
+
+        var tags = scope.Tags;
+        if (tags.Count == 0) return;
+        var merged = new Dictionary<string, object?>();
+        if (metadata.TryGetValue("tags", out var own) && own != null)
+        {
+            if (own is IEnumerable<KeyValuePair<string, string>> strings)
+                foreach (var pair in strings) merged[pair.Key] = pair.Value;
+            else if (own is IEnumerable<KeyValuePair<string, object?>> objects)
+                foreach (var pair in objects) merged[pair.Key] = pair.Value;
+            else
+                // not labels: the caller's value is kept under another name
+                metadata["user_data_tags"] = own;
+        }
+        foreach (var pair in tags) merged[pair.Key] = pair.Value;
+        metadata["tags"] = merged;
     }
 
     public void Debug(string service, string message, Dictionary<string, object?>? metadata = null)
@@ -477,7 +508,8 @@ public sealed class LogTideClient : ILogTideClient
         catch { return frames; }
         if (stackFrames == null) return frames;
 
-        foreach (var frame in stackFrames.Take(MaxStackFrames))
+        // the runtime lists the innermost first: the server wants the outermost first, and keeps those
+        foreach (var frame in stackFrames.Reverse().Take(MaxStackFrames))
         {
             var method = frame.GetMethod();
             var serialized = new Dictionary<string, object?>

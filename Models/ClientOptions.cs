@@ -28,6 +28,22 @@ public class ClientOptions
     public string ServiceName { get; set; } = "app";
 
     /// <summary>
+    /// The host name sent with logs (<c>hostname</c>) and spans (<c>host.name</c>). Null, the default,
+    /// takes the machine's name; an empty string sends none.
+    /// </summary>
+    public string? Hostname { get; set; }
+
+    internal string HostnameOrDefault
+    {
+        get
+        {
+            if (Hostname != null) return Hostname;
+            try { return System.Environment.MachineName; }
+            catch (InvalidOperationException) { return ""; }
+        }
+    }
+
+    /// <summary>
     /// Sample rate for traces (0.0 to 1.0), applied once per trace at its root. Children and requests
     /// carrying a traceparent follow the parent decision. Default: 1.0.
     /// </summary>

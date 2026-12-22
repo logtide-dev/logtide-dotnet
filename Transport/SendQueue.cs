@@ -18,6 +18,7 @@ internal interface ISendObserver
     void Failed();
     void Retried();
     void BreakerOpened();
+    void KeyRefused(int status);
 }
 
 /// <summary>
@@ -74,7 +75,6 @@ internal sealed class SendQueue<T> : IDisposable
     private long _resumeAt;
     private int _failures;
     private bool _full;
-    private bool _warnedAuth;
     private int _refusedInFull;
     private volatile bool _closed;
     private int _kicked;
@@ -311,11 +311,7 @@ internal sealed class SendQueue<T> : IDisposable
             batch.Budget.NotAllRefused = true;
             batch.Budget.Pieces--;
             _observer.Dropped(batch.Items.Count);
-            if (e.StatusCode is 401 or 403 && !_warnedAuth)
-            {
-                _warnedAuth = true;
-                if (_debug) Console.WriteLine($"[LogTide] The API key was refused (HTTP {e.StatusCode}), dropping");
-            }
+            if (e.StatusCode is 401 or 403) _observer.KeyRefused(e.StatusCode);
             return Outcome.Done;
         }
         catch (Exception e)
