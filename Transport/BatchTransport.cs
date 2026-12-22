@@ -1,159 +1,109 @@
-using System.Diagnostics;
 using LogTide.SDK.Enums;
-using LogTide.SDK.Exceptions;
 using LogTide.SDK.Internal;
 using LogTide.SDK.Models;
 using LogTide.SDK.Tracing;
 
 namespace LogTide.SDK.Transport;
 
+/// <summary>Buffers logs and spans, separately, and delivers them.</summary>
 internal sealed class BatchTransport : IDisposable, IAsyncDisposable
 {
-    private readonly ILogTransport _logTransport;
-    private readonly ISpanTransport? _spanTransport;
     private readonly ClientOptions _options;
-    private readonly CircuitBreaker _circuitBreaker;
-    private readonly List<LogEntry> _logBuffer = new();
-    private readonly List<Span> _spanBuffer = new();
-    private readonly object _lock = new();
+    private readonly TimeProvider _time;
+    private readonly SendQueue<LogEntry> _logs;
+    private readonly SendQueue<Span>? _spans;
+    private readonly ITimer _flushTimer;
     private readonly object _metricsLock = new();
-    private readonly Timer _flushTimer;
-    private readonly List<double> _latencyWindow = new();
+    private readonly Queue<double> _latency = new();
     private ClientMetrics _metrics = new();
     private int _disposed; // 0 = not disposed, 1 = disposed; accessed via Interlocked
 
-    public BatchTransport(ILogTransport logTransport, ISpanTransport? spanTransport, ClientOptions options)
+    public BatchTransport(ILogTransport logTransport, ISpanTransport? spanTransport, ClientOptions options,
+        TimeProvider? time = null)
     {
-        _logTransport = logTransport;
-        _spanTransport = spanTransport;
         _options = options;
-        _circuitBreaker = new CircuitBreaker(options.CircuitBreakerThreshold, options.CircuitBreakerResetMs);
-        _flushTimer = new Timer(_ => FireAndForgetFlush(), null, options.FlushIntervalMs, options.FlushIntervalMs);
+        _time = time ?? TimeProvider.System;
+
+        _logs = new SendQueue<LogEntry>(
+            logTransport is IRawTransport raw
+                ? (items, ct) => raw.SendRawAsync(items.Select(i => i.Body).ToList(), ct)
+                : (items, ct) => logTransport.SendAsync(items.Select(i => i.Value).ToList(), ct),
+            Limits((logTransport as IRawTransport)?.EnvelopeBytes ?? 11), Breaker(),
+            new Observer(this, spans: false), _time, options.Debug);
+
+        if (spanTransport != null)
+        {
+            _spans = new SendQueue<Span>(
+                spanTransport is IRawTransport rawSpans
+                    ? (items, ct) => rawSpans.SendRawAsync(items.Select(i => i.Body).ToList(), ct)
+                    : (items, ct) => spanTransport.SendSpansAsync(items.Select(i => i.Value).ToList(), ct),
+                Limits((spanTransport as IRawTransport)?.EnvelopeBytes ?? 0), Breaker(),
+                new Observer(this, spans: true), _time, options.Debug);
+        }
+
+        var interval = TimeSpan.FromMilliseconds(Math.Max(1, options.FlushIntervalMs));
+        _flushTimer = _time.CreateTimer(_ =>
+        {
+            _logs.Drain();
+            _spans?.Drain();
+        }, null, interval, interval);
     }
+
+    private SendLimits Limits(int envelope) => new(
+        _options.BatchSize,
+        Math.Max(1, _options.MaxBufferSize),
+        Math.Max(1, _options.MaxBufferBytes),
+        Math.Max(1, _options.MaxBatchBytes),
+        envelope,
+        Math.Max(0, _options.MaxRetries),
+        TimeSpan.FromMilliseconds(Math.Max(0, _options.RetryDelayMs)),
+        TimeSpan.FromSeconds(_options.HttpTimeoutSeconds > 0 ? _options.HttpTimeoutSeconds : 30));
+
+    private CircuitBreaker Breaker() =>
+        new(_options.CircuitBreakerThreshold, _options.CircuitBreakerResetMs, _time);
+
+    private TimeSpan FlushTimeout => TimeSpan.FromMilliseconds(Math.Max(0, _options.FlushTimeoutMs));
 
     public void Enqueue(LogEntry entry)
     {
-        bool shouldFlush;
-        lock (_lock)
-        {
-            if (_logBuffer.Count >= _options.MaxBufferSize)
-            {
-                lock (_metricsLock) { _metrics.LogsDropped++; }
-                throw new BufferFullException();
-            }
-            _logBuffer.Add(entry);
-            shouldFlush = _logBuffer.Count >= _options.BatchSize;
-        }
-        if (shouldFlush) FireAndForgetFlush();
+        if (WireFormat.Log(entry) is { } body) _logs.Add(entry, body);
+        else Count(m => m.LogsDropped++);
     }
 
     public void EnqueueSpan(Span span)
     {
-        lock (_lock) { _spanBuffer.Add(span); }
+        if (_spans == null) return;
+        if (WireFormat.Span(span) is { } body) _spans.Add(span, body);
+        else Count(m => m.SpansDropped++);
     }
 
-    private void FireAndForgetFlush(object? _ = null)
+    public Task FlushAsync(CancellationToken ct = default) => FlushAsync(once: false, ct);
+
+    private Task FlushAsync(bool once, CancellationToken ct) => Task.WhenAll(
+        _logs.FlushAsync(FlushTimeout, ct, once),
+        _spans?.FlushAsync(FlushTimeout, ct, once) ?? Task.FromResult(true));
+
+    /// <summary>At process end: one try, and more only while the server takes what it gets.</summary>
+    public void FlushAtExit()
     {
         if (Volatile.Read(ref _disposed) == 1) return;
-        Task.Run(() => FlushAsync()).ContinueWith(t =>
-        {
-            if (t.IsFaulted && _options.Debug)
-                Console.WriteLine($"[LogTide] Flush error: {t.Exception?.GetBaseException().Message}");
-        }, TaskContinuationOptions.OnlyOnFaulted);
+        Task.Run(() => FlushAsync(once: true, default)).Wait(FlushTimeout);
     }
 
-    public async Task FlushAsync(CancellationToken ct = default)
+    /// <summary>Waits until nothing is being sent; for tests that move the clock.</summary>
+    internal async Task Settled()
     {
-        List<LogEntry> logs;
-        List<Span> spans;
-        lock (_lock)
-        {
-            if (_logBuffer.Count == 0 && _spanBuffer.Count == 0) return;
-            logs = new List<LogEntry>(_logBuffer);
-            spans = new List<Span>(_spanBuffer);
-            _logBuffer.Clear();
-            _spanBuffer.Clear();
-        }
-
-        if (logs.Count > 0) await SendWithRetryAsync(logs, ct).ConfigureAwait(false);
-        if (spans.Count > 0 && _spanTransport != null)
-            await SendSpansWithRetryAsync(spans, ct).ConfigureAwait(false);
+        while (_logs.Busy || _spans?.Busy == true) await Task.Delay(1).ConfigureAwait(false);
     }
 
-    private async Task SendWithRetryAsync(List<LogEntry> logs, CancellationToken ct)
+    private void Count(Action<ClientMetrics> change)
     {
-        var attempt = 0;
-        var delay = _options.RetryDelayMs;
-        while (attempt <= _options.MaxRetries)
-        {
-            try
-            {
-                if (!_circuitBreaker.CanAttempt())
-                {
-                    lock (_metricsLock) { _metrics.CircuitBreakerTrips++; }
-                    break; // drop to the single LogsDropped increment below
-                }
-                var sw = Stopwatch.StartNew();
-                await _logTransport.SendAsync(logs, ct).ConfigureAwait(false);
-                sw.Stop();
-                _circuitBreaker.RecordSuccess();
-                UpdateLatency(sw.Elapsed.TotalMilliseconds);
-                lock (_metricsLock) { _metrics.LogsSent += logs.Count; }
-                return;
-            }
-            catch (Exception ex)
-            {
-                attempt++;
-                var api = ex as ApiException;
-                var retryable = api?.IsRetryable ?? true; // network errors: retry
-                lock (_metricsLock) { _metrics.Errors++; if (retryable && attempt <= _options.MaxRetries) _metrics.Retries++; }
-
-                // Permanent client errors (4xx except 408/429) will not become
-                // valid by retrying: drop the batch after the first attempt.
-                if (!retryable)
-                {
-                    _circuitBreaker.RecordFailure();
-                    if (_options.Debug)
-                        Console.WriteLine($"[LogTide] Non-retryable error (HTTP {api!.StatusCode}), dropping batch");
-                    break;
-                }
-
-                if (attempt > _options.MaxRetries)
-                {
-                    _circuitBreaker.RecordFailure(); // record once after all retries exhausted
-                    break;
-                }
-                // A server-provided Retry-After overrides the computed backoff
-                await Task.Delay(api?.RetryAfterMs ?? delay, ct).ConfigureAwait(false);
-                delay *= 2;
-            }
-        }
-        lock (_metricsLock) { _metrics.LogsDropped += logs.Count; }
-    }
-
-    private async Task SendSpansWithRetryAsync(List<Span> spans, CancellationToken ct)
-    {
-        try { await _spanTransport!.SendSpansAsync(spans, ct).ConfigureAwait(false); }
-        catch (Exception ex)
-        {
-            if (_options.Debug)
-                Console.WriteLine($"[LogTide] Span send error: {ex.Message}");
-        }
-    }
-
-    private void UpdateLatency(double ms)
-    {
-        lock (_metricsLock)
-        {
-            _latencyWindow.Add(ms);
-            if (_latencyWindow.Count > 100) _latencyWindow.RemoveAt(0);
-            _metrics.AvgLatencyMs = _latencyWindow.Average();
-        }
+        lock (_metricsLock) change(_metrics);
     }
 
     public ClientMetrics GetMetrics() { lock (_metricsLock) { return _metrics.Clone(); } }
-    public void ResetMetrics() { lock (_metricsLock) { _metrics = new(); _latencyWindow.Clear(); } }
-    public CircuitState CircuitBreakerState => _circuitBreaker.State;
+    public void ResetMetrics() { lock (_metricsLock) { _metrics = new(); _latency.Clear(); } }
+    public CircuitState CircuitBreakerState => _logs.Breaker.State;
 
     public void Dispose()
     {
@@ -166,5 +116,30 @@ internal sealed class BatchTransport : IDisposable, IAsyncDisposable
         if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0) return;
         await _flushTimer.DisposeAsync().ConfigureAwait(false);
         await FlushAsync().ConfigureAwait(false);
+        await _logs.CloseAsync().ConfigureAwait(false);
+        if (_spans != null) await _spans.CloseAsync().ConfigureAwait(false);
+    }
+
+    private sealed class Observer(BatchTransport owner, bool spans) : ISendObserver
+    {
+        public void Sent(int count, double latencyMs) => owner.Count(m =>
+        {
+            if (spans) m.SpansSent += count;
+            else m.LogsSent += count;
+            if (!owner._options.EnableMetrics) return;
+            owner._latency.Enqueue(latencyMs);
+            if (owner._latency.Count > 100) owner._latency.Dequeue();
+            m.AvgLatencyMs = owner._latency.Average();
+        });
+
+        public void Dropped(int count) => owner.Count(m =>
+        {
+            if (spans) m.SpansDropped += count;
+            else m.LogsDropped += count;
+        });
+
+        public void Failed() => owner.Count(m => m.Errors++);
+        public void Retried() => owner.Count(m => m.Retries++);
+        public void BreakerOpened() => owner.Count(m => m.CircuitBreakerTrips++);
     }
 }

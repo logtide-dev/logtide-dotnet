@@ -11,9 +11,19 @@ public class ClientMetrics
     public long LogsSent { get; set; }
 
     /// <summary>
-    /// Logs dropped due to buffer overflow.
+    /// Logs lost for any reason: buffer full, refused, retries used up, left at close or captured after it.
     /// </summary>
     public long LogsDropped { get; set; }
+
+    /// <summary>
+    /// Total spans successfully sent.
+    /// </summary>
+    public long SpansSent { get; set; }
+
+    /// <summary>
+    /// Spans lost, for the same reasons as logs.
+    /// </summary>
+    public long SpansDropped { get; set; }
 
     /// <summary>
     /// Total number of send errors.
@@ -42,6 +52,8 @@ public class ClientMetrics
     {
         LogsSent = LogsSent,
         LogsDropped = LogsDropped,
+        SpansSent = SpansSent,
+        SpansDropped = SpansDropped,
         Errors = Errors,
         Retries = Retries,
         AvgLatencyMs = AvgLatencyMs,

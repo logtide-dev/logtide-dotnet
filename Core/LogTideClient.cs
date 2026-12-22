@@ -52,6 +52,7 @@ public sealed class LogTideClient : ILogTideClient
             new LogTideHttpTransport(httpClient),
             new OtlpHttpTransport(httpClient, options),
             options);
+        TrackForExit();
         _queryHttpClient = httpClient;
         _ownsHttpClient = false; // factory manages lifetime
         foreach (var integration in options.Integrations)
@@ -62,11 +63,12 @@ public sealed class LogTideClient : ILogTideClient
     /// Creates a new LogTide client for testing or direct construction.
     /// </summary>
     internal LogTideClient(ClientOptions options, ILogTransport logTransport, ISpanTransport? spanTransport,
-        HttpClient? queryHttpClient = null, bool ownsHttpClient = false)
+        HttpClient? queryHttpClient = null, bool ownsHttpClient = false, TimeProvider? time = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _options.Resolve();
-        _transport = new BatchTransport(logTransport, spanTransport, options);
+        _transport = new BatchTransport(logTransport, spanTransport, options, time);
+        TrackForExit();
         _ownsHttpClient = ownsHttpClient || queryHttpClient == null;
         _queryHttpClient = queryHttpClient ?? new HttpClient { BaseAddress = new Uri(options.ApiUrl.TrimEnd('/')) };
         if (!_queryHttpClient.DefaultRequestHeaders.Contains("X-API-Key") && !string.IsNullOrEmpty(options.ApiKey))
@@ -77,7 +79,24 @@ public sealed class LogTideClient : ILogTideClient
 
     public void Log(LogEntry entry)
     {
-        if (Volatile.Read(ref _disposed) == 1) return;
+        if (entry == null) return;
+        try { Capture(entry); }
+        catch (Exception e)
+        {
+            // capture never breaks the host
+            if (_options.Debug) Console.WriteLine($"[LogTide] Log failed: {e.Message}");
+        }
+    }
+
+    private void Capture(LogEntry entry)
+    {
+        // after close the transport only counts what it is given
+        if (Volatile.Read(ref _disposed) == 1)
+        {
+            _transport.Enqueue(entry);
+            return;
+        }
+        entry.Metadata ??= new();
         var scope = LogTideScope.Current;
         var (activeTraceId, activeSpanId) = ActiveContext(scope);
         if (string.IsNullOrEmpty(entry.TraceId))
@@ -154,6 +173,44 @@ public sealed class LogTideClient : ILogTideClient
         => Log(new LogEntry { Service = service, Level = LogLevel.Critical, Message = message, Metadata = new() { ["exception"] = SerializeException(exception) } });
 
     public Task FlushAsync(CancellationToken cancellationToken = default) => _transport.FlushAsync(cancellationToken);
+
+    internal Task Settled() => _transport.Settled();
+
+    // Clients not disposed yet, to send what they hold when the process ends. Held weakly: this list
+    // keeps none of them alive.
+    private static readonly List<WeakReference<LogTideClient>> Live = new();
+
+    static LogTideClient() => AppDomain.CurrentDomain.ProcessExit += (_, _) => FlushAllAtExit();
+
+    private void TrackForExit()
+    {
+        lock (Live)
+        {
+            Live.RemoveAll(r => !r.TryGetTarget(out var c) || Volatile.Read(ref c._disposed) == 1);
+            Live.Add(new WeakReference<LogTideClient>(this));
+        }
+    }
+
+    internal static void FlushAllAtExit()
+    {
+        LogTideClient[] clients;
+        lock (Live)
+            clients = Live.Select(r => r.TryGetTarget(out var c) ? c : null).OfType<LogTideClient>().ToArray();
+        // one client that cannot reach its server does not use up the others' time
+        Parallel.ForEach(clients, client =>
+        {
+            try
+            {
+                if (Volatile.Read(ref client._disposed) == 1) return;
+                client.CloseAiCalls();
+                client._transport.FlushAtExit();
+            }
+            catch
+            {
+                // the process is ending
+            }
+        });
+    }
 
     public Span StartSpan(string name, string? parentSpanId = null)
         => StartSpan(name, new SpanOptions { ParentSpanId = parentSpanId });
@@ -316,7 +373,7 @@ public sealed class LogTideClient : ILogTideClient
         queryParams.Add($"limit={options.Limit}");
         queryParams.Add($"offset={options.Offset}");
 
-        var url = $"/api/v1/logs?{string.Join("&", queryParams)}";
+        var url = HttpSender.Endpoint(_queryHttpClient, "/api/v1/logs") + $"?{string.Join("&", queryParams)}";
         using var response = await _queryHttpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
 
         if (!response.IsSuccessStatusCode)
@@ -332,7 +389,7 @@ public sealed class LogTideClient : ILogTideClient
 
     public async Task<List<LogEntry>> GetByTraceIdAsync(string traceId, CancellationToken cancellationToken = default)
     {
-        var url = $"/api/v1/logs/trace/{Uri.EscapeDataString(traceId)}";
+        var url = HttpSender.Endpoint(_queryHttpClient, $"/api/v1/logs/trace/{Uri.EscapeDataString(traceId)}");
         using var response = await _queryHttpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
 
         if (!response.IsSuccessStatusCode)
@@ -360,7 +417,7 @@ public sealed class LogTideClient : ILogTideClient
         if (!string.IsNullOrEmpty(options.Service))
             queryParams.Add($"service={Uri.EscapeDataString(options.Service)}");
 
-        var url = $"/api/v1/logs/aggregated?{string.Join("&", queryParams)}";
+        var url = HttpSender.Endpoint(_queryHttpClient, "/api/v1/logs/aggregated") + $"?{string.Join("&", queryParams)}";
         using var response = await _queryHttpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
 
         if (!response.IsSuccessStatusCode)

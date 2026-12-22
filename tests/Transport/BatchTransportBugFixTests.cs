@@ -54,13 +54,14 @@ public class BatchTransportBugFixTests
         transport.Enqueue(new LogEntry { Service = "s", Message = "1" });
         await transport.FlushAsync();
 
-        // Second log should be blocked by circuit breaker
+        // The open breaker keeps the second log; a flush tries once more without using up its retries
         transport.Enqueue(new LogEntry { Service = "s", Message = "2" });
         await transport.FlushAsync();
+        Assert.Equal(1, transport.GetMetrics().LogsDropped);
 
-        var metrics = transport.GetMetrics();
-        // Each log should be counted exactly once as dropped
-        Assert.Equal(2, metrics.LogsDropped);
+        // at close it is given up, and each log was counted once
+        await transport.DisposeAsync();
+        Assert.Equal(2, transport.GetMetrics().LogsDropped);
     }
 
     [Fact]

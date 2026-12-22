@@ -1,5 +1,4 @@
 using Xunit;
-using LogTide.SDK.Exceptions;
 using LogTide.SDK.Models;
 using LogTide.SDK.Tests.Helpers;
 using LogTide.SDK.Transport;
@@ -41,16 +40,19 @@ public class BatchTransportTests
     }
 
     [Fact]
-    public async Task Enqueue_DropsLog_WhenBufferFull()
+    public async Task Enqueue_DropsTheOldest_WhenBufferFull()
     {
         var fake = new FakeTransport();
         var opts = Opts();
         opts.MaxBufferSize = 2;
         await using var transport = new BatchTransport(fake, fake, opts);
 
-        transport.Enqueue(new LogEntry());
-        transport.Enqueue(new LogEntry());
-        Assert.Throws<BufferFullException>(() => transport.Enqueue(new LogEntry()));
+        foreach (var message in new[] { "1", "2", "3" })
+            transport.Enqueue(new LogEntry { Service = "s", Message = message });
+        await transport.FlushAsync();
+
+        Assert.Equal(["2", "3"], fake.LogBatches.Single().Select(e => e.Message));
+        Assert.Equal(1, transport.GetMetrics().LogsDropped);
     }
 
     [Fact]
