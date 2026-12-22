@@ -84,7 +84,8 @@ internal sealed class LogTidePipelinePolicy(ILogTideClient client, AiOptions opt
         var content = message.Request.Content;
         if (content == null || !content.TryComputeLength(out var length) || length > MaxRequest) return default;
         var copy = new MemoryStream((int)length);
-        content.WriteTo(copy, message.CancellationToken);
+        // not with the call's token: a call cancelled before it is sent is recorded too
+        content.WriteTo(copy, CancellationToken.None);
         return copy.GetBuffer().AsMemory(0, (int)copy.Length);
     }
 
