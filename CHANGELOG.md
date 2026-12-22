@@ -15,6 +15,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`LogTide.SDK.Extensions.AI` package**: `chatClient.WithLogTide(...)` records any `IChatClient`, and steps aside when the request is already recorded further down
 - `SpanOptions.Activate`: false starts a span that does not become the active one
 - Disposing the client, or ending the process, sends the model calls still open with what they had received
+- `ClientOptions.MaxBufferBytes`, `MaxBatchBytes`, `FlushTimeoutMs`; `ClientMetrics.SpansSent`, `SpansDropped`
+
+### Fixed
+
+- **Logs were lost after a server outage**: the whole backlog went out in one request, and a batch met by an open circuit breaker was thrown away. Entries are now kept while the server is away and delivered in order, in requests of at most 1000 entries, one at a time. Spans follow the same rules (they were sent once and dropped on any failure)
+- A `400` or `413` splits the batch, so one entry the server refuses no longer costs the others
+- One entry that cannot be serialised (a cycle, a value JSON has no form for) no longer costs its batch
+- A process that ends without disposing the client sends what it still holds
+- A path in the DSN or API URL was dropped from the ingestion, span and query endpoints
+- `AddLogTide` with only a `Dsn` failed to build the `HttpClient`
+
+### Changed
+
+- **A full buffer drops the oldest entry** instead of throwing `BufferFullException` from the logging call
+- Defaults: `MaxBufferSize` 20000 (was 10000), `MaxRetries` 30 (was 3), `CircuitBreakerResetMs` 10000 (was 30000)
+- `FlushAsync` waits at most `FlushTimeoutMs`, and returns leaving what could not be sent in the buffer
 
 ## [0.10.0] - 2026-12-17
 

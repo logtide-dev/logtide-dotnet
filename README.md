@@ -342,17 +342,31 @@ Log.Logger = new LoggerConfiguration()
 | `ServiceName` | `string` | `"app"` | Service name for tracing |
 | `BatchSize` | `int` | `100` | Logs to batch before sending |
 | `FlushIntervalMs` | `int` | `5000` | Auto-flush interval in ms |
-| `MaxBufferSize` | `int` | `10000` | Max buffer size (drop policy) |
-| `MaxRetries` | `int` | `3` | Retry attempts on failure |
-| `RetryDelayMs` | `int` | `1000` | Initial retry delay (exponential backoff) |
-| `CircuitBreakerThreshold` | `int` | `5` | Failures before opening circuit |
-| `CircuitBreakerResetMs` | `int` | `30000` | Time before retrying after circuit opens |
+| `MaxBufferSize` | `int` | `20000` | Most logs, and most spans, kept while they cannot be sent |
+| `MaxBufferBytes` | `int` | `16 MiB` | The same limit in bytes |
+| `MaxBatchBytes` | `int` | `5 MiB` | Most bytes in one request |
+| `MaxRetries` | `int` | `30` | Times a batch is sent again before it is dropped |
+| `RetryDelayMs` | `int` | `1000` | Initial retry delay (doubles up to 10 s) |
+| `CircuitBreakerThreshold` | `int` | `5` | Failures before opening circuit, `0` disables it |
+| `CircuitBreakerResetMs` | `int` | `10000` | Time before retrying after circuit opens |
+| `FlushTimeoutMs` | `int` | `10000` | Longest wait of a flush, a dispose and the end of the process |
+| `HttpTimeoutSeconds` | `int` | `30` | Timeout of one request |
 | `TracesSampleRate` | `double` | `1.0` | Fraction of traces kept, decided once at the root |
 | `Environment` | `string?` | `null` | `deployment.environment` on spans |
 | `Release` | `string?` | `null` | `service.version` on spans |
 | `Integrations` | `List<IIntegration>` | `[]` | Integrations to register |
 | `GlobalMetadata` | `Dictionary` | `{}` | Metadata added to all logs |
 | `Debug` | `bool` | `false` | Enable debug logging to console |
+
+---
+
+## Delivery
+
+Logs and spans are buffered apart and sent oldest first, one request at a time, at most 1000 entries each. While the server cannot be reached (network errors, timeouts, `408`, `429`, `5xx`) they are kept and sent again, honouring `Retry-After`; an open circuit breaker only pauses sending. A `400` or `413` splits the batch so that only the refused entry is lost; other `4xx` answers drop it. When the buffer is full the oldest entries are dropped: logging never throws and never blocks. `GetMetrics()` counts what was sent and dropped.
+
+Dispose the client to send what is left (the host does it for a client registered with `AddLogTide`). If the process ends without it, the SDK tries once more, waiting at most `FlushTimeoutMs`. Nothing is sent after a crash or a kill.
+
+A path in the DSN or API URL is kept as the prefix of every endpoint.
 
 ---
 
