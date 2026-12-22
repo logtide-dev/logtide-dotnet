@@ -81,8 +81,11 @@ public class ConfigureTracingTests
             o.TracesSampleRate = 2;
         }));
 
-    [Fact]
-    public async Task ExportsToTheLogTideEndpointWithTheApiKeyAndSwitchesTheBridge()
+    [Theory]
+    [InlineData("", "/v1/otlp/traces")]
+    [InlineData("/logtide", "/logtide/v1/otlp/traces")]
+    [InlineData("/logtide/api/v1/ingest", "/logtide/v1/otlp/traces")]
+    public async Task ExportsToTheLogTideEndpointWithTheApiKeyAndSwitchesTheBridge(string prefix, string expected)
     {
         var port = FreePort();
         using var listener = new HttpListener();
@@ -103,7 +106,7 @@ public class ConfigureTracingTests
         using var source = new ActivitySource("test.preset");
         var provider = LogTideOpenTelemetry.ConfigureTracing(o =>
         {
-            o.Dsn = $"http://lp_secret@localhost:{port}";
+            o.Dsn = $"http://lp_secret@localhost:{port}{prefix}";
             o.ServiceName = "svc";
             o.Environment = "test";
             o.Release = "1.0.0";
@@ -118,7 +121,7 @@ public class ConfigureTracingTests
         Assert.True(provider.ForceFlush(5000));
 
         var (path, key, type, length) = await received.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.Equal("/v1/otlp/traces", path);
+        Assert.Equal(expected, path);
         Assert.Equal("lp_secret", key);
         Assert.Contains("protobuf", type);
         Assert.True(length > 0);
