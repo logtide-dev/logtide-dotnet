@@ -67,7 +67,7 @@ internal static class EntryTrimmer
         for (var length = 8192; length >= 128; length /= 2)
         {
             copy = Shorten(value, length)!;
-            // an exception keeps its type and message, and as many of its outermost frames as fit
+            // an exception keeps its type and message, and as many frames as fit: the outermost, at the end, go first
             if (key == "exception" && copy is JsonObject exception)
             {
                 if (Size(exception) > MaxField) exception.Remove("raw");

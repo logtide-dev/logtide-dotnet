@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using LogTide.SDK.Core;
 using LogTide.SDK.Middleware;
@@ -271,16 +272,35 @@ public sealed class ScopeAndWireTests : IAsyncLifetime
         Assert.InRange(Raw(metadata, "exception").Length, 1, 10_240);
     }
 
-    [Fact] // 003 §4: outermost first, and the outermost are the ones kept
-    public void FramesAreOutermostFirst()
+    [Fact] // 003 §4: innermost first, so that the throwing line leads, and the innermost are the ones kept
+    public void FramesAreInnermostFirst()
     {
         var frames = (List<Dictionary<string, object?>>)LogTideClient.SerializeException(Outer())["stacktrace"]!;
-        Assert.EndsWith(nameof(Outer), (string)frames[0]["function"]!);
-        Assert.EndsWith(nameof(Throw), (string)frames[^1]["function"]!);
+        AssertThrownHere(frames[0]["function"], frames[0]["line"]);
+        Assert.EndsWith(nameof(Outer), (string)frames[^1]["function"]!);
 
         var deep = (List<Dictionary<string, object?>>)LogTideClient.SerializeException(Deep(150))["stacktrace"]!;
         Assert.Equal(100, deep.Count);
-        Assert.EndsWith(nameof(Deep), (string)deep[0]["function"]!);
+        AssertThrownHere(deep[0]["function"], deep[0]["line"]);
+        Assert.EndsWith(nameof(Recurse), (string)deep[^1]["function"]!);
+    }
+
+    [Fact] // trimming for size takes the outermost frames, never the throwing one
+    public async Task TrimmingAStackKeepsTheThrowingLine()
+    {
+        var metadata = await Metadata(client =>
+            client.Info("s", "m", new() { ["exception"] = LogTideClient.SerializeException(Deep(150)) }));
+        var frames = metadata.GetProperty("exception").GetProperty("stacktrace");
+        Assert.InRange(frames.GetArrayLength(), 5, 99);
+        AssertThrownHere(frames[0].GetProperty("function").GetString(), frames[0].GetProperty("line").GetInt32());
+    }
+
+    private static int _throwingLine;
+
+    private static void AssertThrownHere(object? function, object? line)
+    {
+        Assert.EndsWith(nameof(Throw), (string)function!);
+        Assert.Equal(_throwingLine, line);
     }
 
     private static Exception Outer()
@@ -290,7 +310,13 @@ public sealed class ScopeAndWireTests : IAsyncLifetime
         return null!;
     }
 
-    private static void Throw() => throw new InvalidOperationException("boom");
+    private static int Line([CallerLineNumber] int line = 0) => line;
+
+    private static void Throw()
+    {
+        _throwingLine = Line() + 1;
+        throw new InvalidOperationException("boom");
+    }
 
     private static Exception Deep(int depth)
     {
@@ -299,7 +325,11 @@ public sealed class ScopeAndWireTests : IAsyncLifetime
         return null!;
     }
 
-    private static int Recurse(int depth) => depth == 0 ? throw new InvalidOperationException("deep") : Recurse(depth - 1) + 1;
+    private static int Recurse(int depth)
+    {
+        if (depth == 0) Throw();
+        return depth == 0 ? 0 : Recurse(depth - 1) + 1;
+    }
 
     // the host name
 

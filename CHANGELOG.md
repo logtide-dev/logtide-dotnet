@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - One entry that cannot be serialised (a cycle, a value JSON has no form for) no longer costs its batch
 - A process that ends without disposing the client sends what it still holds
 - `BigInteger` values arrived as an object and tuples as `{}`; integers beyond 2^53 were rounded by the server
-- Exception frames are sent outermost first, as the server expects, keeping the outermost when there are too many
+- Stack frames stay innermost first, the throwing line at the top, as in 0.10.0: an exception trimmed for size loses its outermost frames, as one with more than 100 does
 - A metadata field over 10 KiB is shortened instead of sent whole
 - A refused API key was warned about twice, once for logs and once for spans
 - A path in the DSN or API URL was dropped from the ingestion, span and query endpoints

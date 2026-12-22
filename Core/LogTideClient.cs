@@ -508,8 +508,8 @@ public sealed class LogTideClient : ILogTideClient
         catch { return frames; }
         if (stackFrames == null) return frames;
 
-        // the runtime lists the innermost first: the server wants the outermost first, and keeps those
-        foreach (var frame in stackFrames.Reverse().Take(MaxStackFrames))
+        // innermost first, as the runtime lists them and the server reads them: the throwing line leads
+        foreach (var frame in stackFrames.Take(MaxStackFrames))
         {
             var method = frame.GetMethod();
             var serialized = new Dictionary<string, object?>
