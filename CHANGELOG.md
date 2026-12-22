@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Logs were lost after a server outage**: the whole backlog went out in one request, and a batch met by an open circuit breaker was thrown away. Entries are now kept while the server is away and delivered in order, in requests of at most 1000 entries, one at a time. Spans follow the same rules (they were sent once and dropped on any failure)
-- A `400` or `413` splits the batch, so one entry the server refuses no longer costs the others
+- A `400` or `413` splits the batch, so one entry the server refuses no longer costs the others. A server that refuses everything gets one request per batch after the second
 - One entry that cannot be serialised (a cycle, a value JSON has no form for) no longer costs its batch
 - A process that ends without disposing the client sends what it still holds
 - A path in the DSN or API URL was dropped from the ingestion, span and query endpoints

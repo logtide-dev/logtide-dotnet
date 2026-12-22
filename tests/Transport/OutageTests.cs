@@ -144,15 +144,56 @@ public sealed class OutageTests : IAsyncLifetime
         Assert.Equal(1, client.GetMetrics().LogsDropped);
     }
 
-    [Fact] // T06
+    // no periodic send, so that batches are the default 100
+    private static void DefaultBatches(ClientOptions o) => o.FlushIntervalMs = 600_000;
+
+    [Fact] // T06: measured at the default batch size
     public async Task AServerThatRefusesEverythingGetsBoundedRequests()
     {
         _server.Refuse = _ => 400;
-        var client = Client(o => o.BatchSize = 1000);
+        var client = Client(DefaultBatches);
         Log(client, 0, 1000);
         await client.FlushAsync();
         await Until(() => client.GetMetrics().LogsDropped == 1000);
-        Assert.True(_server.Requests.Count < 150, $"{_server.Requests.Count} requests");
+        // two batches split to the limit, then one request each
+        Assert.True(_server.Requests.Count < 300, $"{_server.Requests.Count} requests");
+        Assert.Equal(8, _server.Requests.Count(r => r.Count == 100) - 2);
+    }
+
+    [Fact] // T06: splitting comes back once a batch is accepted
+    public async Task SplittingResumesAfterABatchIsAccepted()
+    {
+        _server.Refuse = _ => 413;
+        var client = Client(DefaultBatches);
+        Log(client, 0, 300);
+        await client.FlushAsync();
+        _server.Refuse = body => body.Contains("poison") ? 400 : 0;
+        Log(client, 300, 100);
+        await client.FlushAsync();
+        Log(client, 400, 50);
+        client.Info("s", "poison");
+        Log(client, 450, 49);
+        await client.FlushAsync();
+        Assert.Equal(Numbered(300, 199), _server.Accepted);
+        Assert.Equal(301, client.GetMetrics().LogsDropped);
+    }
+
+    [Fact] // T06: small refused batches are not a sign that everything is refused
+    public async Task RefusedSingleEntriesDoNotStopSplitting()
+    {
+        _server.Refuse = body => body.Contains("poison") ? 400 : 0;
+        var client = Client(DefaultBatches);
+        for (var i = 0; i < 3; i++)
+        {
+            client.Info("s", "poison");
+            await client.FlushAsync();
+        }
+        Log(client, 0, 20);
+        client.Info("s", "poison");
+        Log(client, 20, 20);
+        await client.FlushAsync();
+        Assert.Equal(Numbered(0, 40), _server.Accepted);
+        Assert.Equal(4, client.GetMetrics().LogsDropped);
     }
 
     [Theory] // T07

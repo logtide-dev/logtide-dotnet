@@ -362,7 +362,7 @@ Log.Logger = new LoggerConfiguration()
 
 ## Delivery
 
-Logs and spans are buffered apart and sent oldest first, one request at a time, at most 1000 entries each. While the server cannot be reached (network errors, timeouts, `408`, `429`, `5xx`) they are kept and sent again, honouring `Retry-After`; an open circuit breaker only pauses sending. A `400` or `413` splits the batch so that only the refused entry is lost; other `4xx` answers drop it. When the buffer is full the oldest entries are dropped: logging never throws and never blocks. `GetMetrics()` counts what was sent and dropped.
+Logs and spans are buffered apart and sent oldest first, one request at a time, at most 1000 entries each. While the server cannot be reached (network errors, timeouts, `408`, `429`, `5xx`) they are kept and sent again, honouring `Retry-After`; an open circuit breaker only pauses sending. A `400` or `413` splits the batch so that only the refused entry is lost; when two batches in a row are refused to the last entry, the next ones are sent once and dropped whole until the server accepts one. Other `4xx` answers drop the batch. When the buffer is full the oldest entries are dropped: logging never throws and never blocks. `GetMetrics()` counts what was sent and dropped.
 
 Dispose the client to send what is left (the host does it for a client registered with `AddLogTide`). If the process ends without it, the SDK tries once more, waiting at most `FlushTimeoutMs`. Nothing is sent after a crash or a kill.
 

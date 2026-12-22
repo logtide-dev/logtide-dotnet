@@ -28,12 +28,20 @@ internal sealed class SendQueue<T> : IDisposable
 {
     private const int MaxEntriesPerRequest = 1000;
     private const int MaxSplits = 64;
+    // two batches of this size or more, refused down to their last entry, mean the server refuses everything
+    private const int RefusalsToStopSplitting = 2;
+    private const int SmallestBatchThatCounts = 10;
     private static readonly TimeSpan MaxPause = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan MaxRetryAfter = TimeSpan.FromMinutes(5);
 
-    private sealed class Budget
+    // what the pieces of one original batch share
+    private sealed class Budget(int size)
     {
+        public int Size { get; } = size;
         public int Splits;
+        public int Pieces = 1;
+        /// <summary>Some of it was accepted, or was lost for another reason: not refused in full.</summary>
+        public bool NotAllRefused;
     }
 
     // a batch taken from the buffer: it keeps its contents until it is delivered or given up
@@ -67,6 +75,7 @@ internal sealed class SendQueue<T> : IDisposable
     private int _failures;
     private bool _full;
     private bool _warnedAuth;
+    private int _refusedInFull;
     private volatile bool _closed;
     private int _kicked;
     private int _pumps;
@@ -133,7 +142,12 @@ internal sealed class SendQueue<T> : IDisposable
             {
                 oldest = node.Value.Items[0];
                 node.Value.Items.RemoveAt(0);
-                if (node.Value.Items.Count == 0) _front.RemoveFirst();
+                node.Value.Budget.NotAllRefused = true;
+                if (node.Value.Items.Count == 0)
+                {
+                    node.Value.Budget.Pieces--;
+                    _front.RemoveFirst();
+                }
             }
             else if (!_buffer.TryDequeue(out oldest)) break;
             _count--;
@@ -173,7 +187,7 @@ internal sealed class SendQueue<T> : IDisposable
                     size += next.Body.Length + 1;
                     items.Add(_buffer.Dequeue());
                 }
-                batch = new Batch(items, new Budget());
+                batch = new Batch(items, new Budget(items.Count));
             }
             // the batch being sent is outside the limits until it comes back
             _count -= batch.Items.Count;
@@ -275,6 +289,10 @@ internal sealed class SendQueue<T> : IDisposable
             using var cancel = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, _abandon.Token);
             await _send(batch.Items, cancel.Token).WaitAsync(cancel.Token).ConfigureAwait(false);
             Succeeded();
+            // the server takes entries: splitting is worth it again
+            batch.Budget.NotAllRefused = true;
+            batch.Budget.Pieces--;
+            _refusedInFull = 0;
             _observer.Sent(batch.Items.Count, _time.GetElapsedTime(started).TotalMilliseconds);
             return Outcome.Done;
         }
@@ -290,6 +308,8 @@ internal sealed class SendQueue<T> : IDisposable
         {
             _observer.Failed();
             Breaker.EndProbe();
+            batch.Budget.NotAllRefused = true;
+            batch.Budget.Pieces--;
             _observer.Dropped(batch.Items.Count);
             if (e.StatusCode is 401 or 403 && !_warnedAuth)
             {
@@ -324,6 +344,8 @@ internal sealed class SendQueue<T> : IDisposable
 
             if (batch.Attempts > _limits.MaxRetries)
             {
+                batch.Budget.NotAllRefused = true;
+                batch.Budget.Pieces--;
                 _observer.Dropped(batch.Items.Count);
                 if (_debug) Console.WriteLine($"[LogTide] Giving up on {batch.Items.Count} entries: {e.Message}");
             }
@@ -356,12 +378,19 @@ internal sealed class SendQueue<T> : IDisposable
     // halves, until the entry the server will not take is alone
     private void Split(Batch batch)
     {
-        if (batch.Items.Count == 1 || batch.Budget.Splits >= MaxSplits)
+        var refusing = _refusedInFull >= RefusalsToStopSplitting;
+        if (refusing || batch.Items.Count == 1 || batch.Budget.Splits >= MaxSplits)
         {
             _observer.Dropped(batch.Items.Count);
+            var budget = batch.Budget;
+            if (--budget.Pieces > 0 || budget.NotAllRefused || budget.Size < SmallestBatchThatCounts || refusing)
+                return;
+            if (++_refusedInFull == RefusalsToStopSplitting && _debug)
+                Console.WriteLine("[LogTide] The server refuses everything: batches are dropped whole until it takes one");
             return;
         }
         batch.Budget.Splits++;
+        batch.Budget.Pieces++;
         var half = batch.Items.Count / 2;
         Return(new Batch(batch.Items.GetRange(0, half), batch.Budget),
             new Batch(batch.Items.GetRange(half, batch.Items.Count - half), batch.Budget));
