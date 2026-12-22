@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`LogTide.SDK.Extensions.AI` package**: `chatClient.WithLogTide(...)` records any `IChatClient`, and steps aside when the request is already recorded further down
 - `SpanOptions.Activate`: false starts a span that does not become the active one
 - Disposing the client, or ending the process, sends the model calls still open with what they had received
+- `LogTideScope.SetUser`, `SetTag`, `RemoveTag`, on logs and on the middleware's request span
+- `ClientOptions.Hostname`: logs carry `hostname` and spans `host.name`, the machine's name by default
 - `ClientOptions.MaxBufferBytes`, `MaxBatchBytes`, `FlushTimeoutMs`; `ClientMetrics.SpansSent`, `SpansDropped`
 
 ### Fixed
@@ -23,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `400` or `413` splits the batch, so one entry the server refuses no longer costs the others. A server that refuses everything gets one request per batch after the second
 - One entry that cannot be serialised (a cycle, a value JSON has no form for) no longer costs its batch
 - A process that ends without disposing the client sends what it still holds
+- `BigInteger` values arrived as an object and tuples as `{}`; integers beyond 2^53 were rounded by the server
+- Exception frames are sent outermost first, as the server expects, keeping the outermost when there are too many
+- A metadata field over 10 KiB is shortened instead of sent whole
+- A refused API key was warned about twice, once for logs and once for spans
 - A path in the DSN or API URL was dropped from the ingestion, span and query endpoints
 - `AddLogTide` with only a `Dsn` failed to build the `HttpClient`
 

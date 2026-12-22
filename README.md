@@ -277,6 +277,24 @@ tool.RecordResponse(new AiResponse { ToolResult = await GetOrder(args) });
 
 ---
 
+## User and Tags
+
+```csharp
+using var scope = LogTideScope.Create();       // the middleware makes one per request
+scope.SetUser("u-123", username: "alice");     // LogTideScope.Current?.SetUser(...) inside a request
+scope.SetTag("tenant", "acme");
+
+client.Info("api", "Order placed");            // metadata.user and metadata.tags
+scope.RemoveTag("tenant");
+scope.SetUser(null);                           // clears the user
+```
+
+Each log takes a copy when it is written. A scope created inside another starts with its user and tags and changes only its own. A `user` in the entry's own metadata wins over the scope's; a scope tag wins over an entry tag with the same name. The middleware also puts them on the request span (`enduser.id`, `user.email`, `user.name`, one attribute per tag). Nothing about the user is collected unless you set it.
+
+Integers beyond 2^53 and `BigInteger` values are sent as strings, tuples as arrays. A metadata field over 10 KiB is shortened and the entry marked `_truncated`.
+
+---
+
 ## Breadcrumbs
 
 ```csharp
@@ -354,6 +372,7 @@ Log.Logger = new LoggerConfiguration()
 | `TracesSampleRate` | `double` | `1.0` | Fraction of traces kept, decided once at the root |
 | `Environment` | `string?` | `null` | `deployment.environment` on spans |
 | `Release` | `string?` | `null` | `service.version` on spans |
+| `Hostname` | `string?` | machine name | `hostname` on logs, `host.name` on spans; `""` sends none |
 | `Integrations` | `List<IIntegration>` | `[]` | Integrations to register |
 | `GlobalMetadata` | `Dictionary` | `{}` | Metadata added to all logs |
 | `Debug` | `bool` | `false` | Enable debug logging to console |
