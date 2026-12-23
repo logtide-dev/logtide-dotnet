@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-23
+
+### Added
+
+- **Calls to language models as spans**, in `LogTide.SDK.AI`: `ILogTideClient.StartAiCall` for any provider and for tool executions, `LogTideAi.WithConversation`, `AiOptions`. Content is off by default. The core package gets no new dependency
+- **`LogTide.SDK.OpenAI` package**: `LogTideOpenAIClient`, `LogTideChatClient` and `options.AddLogTide(...)` record chat completions, responses and embeddings of the official `OpenAI` client, streaming included
+- **`LogTide.SDK.Anthropic` package**: `client.WithLogTide(...)` and `LogTideAnthropicHandler` record the messages of the official `Anthropic` client, with tool runners and message threads. The client's own spans are turned off on the wrapped client
+- **`LogTide.SDK.Extensions.AI` package**: `chatClient.WithLogTide(...)` records any `IChatClient`, and steps aside when the request is already recorded further down
+- `SpanOptions.Activate`: false starts a span that does not become the active one
+- Disposing the client, or ending the process, sends the model calls still open with what they had received
+- `LogTideScope.SetUser`, `SetTag`, `RemoveTag`, on logs and on the middleware's request span
+- `ClientOptions.Hostname`: logs carry `hostname` and spans `host.name`, the machine's name by default
+- `ClientOptions.MaxBufferBytes`, `MaxBatchBytes`, `FlushTimeoutMs`; `ClientMetrics.SpansSent`, `SpansDropped`
+
+### Fixed
+
+- **Logs were lost after a server outage**: the whole backlog went out in one request, and a batch met by an open circuit breaker was thrown away. Entries are now kept while the server is away and delivered in order, in requests of at most 1000 entries, one at a time. Spans follow the same rules (they were sent once and dropped on any failure)
+- A `400` or `413` splits the batch, so one entry the server refuses no longer costs the others. A server that refuses everything gets one request per batch after the second
+- One entry that cannot be serialised (a cycle, a value JSON has no form for) no longer costs its batch
+- A process that ends without disposing the client sends what it still holds
+- `BigInteger` values arrived as an object and tuples as `{}`; integers beyond 2^53 were rounded by the server
+- Stack frames stay innermost first, the throwing line at the top, as in 0.10.0: an exception trimmed for size loses its outermost frames, as one with more than 100 does
+- A metadata field over 10 KiB is shortened instead of sent whole
+- A refused API key was warned about twice, once for logs and once for spans
+- A path in the DSN or API URL was dropped from the ingestion, span and query endpoints
+- `AddLogTide` with only a `Dsn` failed to build the `HttpClient`
+
+### Changed
+
+- **A full buffer drops the oldest entry** instead of throwing `BufferFullException` from the logging call
+- Defaults: `MaxBufferSize` 20000 (was 10000), `MaxRetries` 30 (was 3), `CircuitBreakerResetMs` 10000 (was 30000)
+- `FlushAsync` waits at most `FlushTimeoutMs`, and returns leaving what could not be sent in the buffer
+
 ## [0.10.0] - 2026-12-17
 
 ### Added

@@ -39,6 +39,12 @@ public class LogEntry
     public Dictionary<string, object?> Metadata { get; set; } = new();
 
     /// <summary>
+    /// Host the entry came from. The client fills it from its <c>Hostname</c> option.
+    /// </summary>
+    [JsonPropertyName("hostname")]
+    public string? Hostname { get; set; }
+
+    /// <summary>
     /// Optional trace ID for distributed tracing.
     /// </summary>
     [JsonPropertyName("trace_id")]
@@ -77,6 +83,9 @@ internal class SerializableLogEntry
     [JsonPropertyName("metadata")]
     public Dictionary<string, object?>? Metadata { get; set; }
 
+    [JsonPropertyName("hostname")]
+    public string? Hostname { get; set; }
+
     [JsonPropertyName("trace_id")]
     public string? TraceId { get; set; }
 
@@ -93,6 +102,7 @@ internal class SerializableLogEntry
         Message = entry.Message,
         Time = entry.Time,
         Metadata = entry.Metadata.Count > 0 ? entry.Metadata : null,
+        Hostname = string.IsNullOrEmpty(entry.Hostname) ? null : entry.Hostname,
         TraceId = entry.TraceId,
         SpanId = entry.SpanId,
         SessionId = entry.SessionId

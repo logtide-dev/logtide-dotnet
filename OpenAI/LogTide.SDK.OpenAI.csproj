@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net9.0</TargetFrameworks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>13</LangVersion>
+
+    <!-- Package Info -->
+    <PackageId>LogTide.SDK.OpenAI</PackageId>
+    <Version>0.11.0</Version>
+    <Authors>LogTide</Authors>
+    <Company>LogTide</Company>
+    <Description>Record the calls of the official OpenAI .NET client in LogTide: conversations, tokens and errors, as spans.</Description>
+    <Copyright>Copyright © 2024 LogTide</Copyright>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://logtide.dev</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/logtide-dev/logtide-sdk-csharp</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>logging;observability;openai;llm;ai;distributed-tracing</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- OPENAI001: the Responses API and the client factories are marked experimental -->
+    <NoWarn>$(NoWarn);CS1591;OPENAI001</NoWarn>
+    <NuGetAudit>true</NuGetAudit>
+    <NuGetAuditLevel>moderate</NuGetAuditLevel>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LogTide.SDK.csproj" />
+    <Compile Include="..\Shared\*.cs" LinkBase="Shared" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="OpenAI" Version="2.15.0" />
+    <!-- the version OpenAI asks for has a known advisory -->
+    <PackageReference Include="System.Text.Json" Version="10.0.16" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+</Project>

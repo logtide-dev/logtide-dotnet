@@ -51,11 +51,11 @@ public class ModelsTests
         // Assert
         Assert.Equal(100, options.BatchSize);
         Assert.Equal(5000, options.FlushIntervalMs);
-        Assert.Equal(10000, options.MaxBufferSize);
-        Assert.Equal(3, options.MaxRetries);
+        Assert.Equal(20000, options.MaxBufferSize);
+        Assert.Equal(30, options.MaxRetries);
         Assert.Equal(1000, options.RetryDelayMs);
         Assert.Equal(5, options.CircuitBreakerThreshold);
-        Assert.Equal(30000, options.CircuitBreakerResetMs);
+        Assert.Equal(10000, options.CircuitBreakerResetMs);
         Assert.True(options.EnableMetrics);
         Assert.False(options.Debug);
         Assert.False(options.AutoTraceId);

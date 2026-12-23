@@ -13,7 +13,8 @@ internal class CircuitBreaker
     
     private CircuitState _state = CircuitState.Closed;
     private int _failureCount;
-    private DateTime? _lastFailureTime;
+    private long? _lastFailure;
+    private readonly TimeProvider _time;
     private bool _halfOpenProbePending;
 
     /// <summary>
@@ -21,8 +22,10 @@ internal class CircuitBreaker
     /// </summary>
     /// <param name="threshold">Number of failures before opening.</param>
     /// <param name="resetTimeoutMs">Time in ms before transitioning to half-open.</param>
-    public CircuitBreaker(int threshold, int resetTimeoutMs)
+    /// <param name="time">The clock. Default: the system's.</param>
+    public CircuitBreaker(int threshold, int resetTimeoutMs, TimeProvider? time = null)
     {
+        _time = time ?? TimeProvider.System;
         _threshold = threshold;
         _resetTimeoutMs = resetTimeoutMs;
     }
@@ -56,16 +59,42 @@ internal class CircuitBreaker
     }
 
     /// <summary>
-    /// Records a failed operation.
+    /// Records a failed operation. Returns true when this one opened the circuit. A threshold of 0
+    /// keeps it closed for ever.
     /// </summary>
-    public void RecordFailure()
+    public bool RecordFailure()
     {
         lock (_lock)
         {
+            UpdateState();
             _failureCount++;
             _halfOpenProbePending = false;
-            _lastFailureTime = DateTime.UtcNow;
-            if (_failureCount >= _threshold) _state = CircuitState.Open;
+            _lastFailure = _time.GetTimestamp();
+            if (_threshold <= 0 || _failureCount < _threshold) return false;
+            var opened = _state != CircuitState.Open;
+            _state = CircuitState.Open;
+            return opened;
+        }
+    }
+
+    /// <summary>The probe ended without telling whether the server is well.</summary>
+    public void EndProbe()
+    {
+        lock (_lock) _halfOpenProbePending = false;
+    }
+
+    /// <summary>How long the circuit stays open; zero when it is not.</summary>
+    public TimeSpan RetryIn
+    {
+        get
+        {
+            lock (_lock)
+            {
+                UpdateState();
+                return _state == CircuitState.Open
+                    ? TimeSpan.FromMilliseconds(_resetTimeoutMs) - _time.GetElapsedTime(_lastFailure!.Value)
+                    : TimeSpan.Zero;
+            }
         }
     }
 
@@ -88,13 +117,10 @@ internal class CircuitBreaker
 
     private void UpdateState()
     {
-        if (_state == CircuitState.Open && _lastFailureTime.HasValue)
+        if (_state == CircuitState.Open && _lastFailure.HasValue
+            && _time.GetElapsedTime(_lastFailure.Value).TotalMilliseconds >= _resetTimeoutMs)
         {
-            var elapsed = DateTime.UtcNow - _lastFailureTime.Value;
-            if (elapsed.TotalMilliseconds >= _resetTimeoutMs)
-            {
-                _state = CircuitState.HalfOpen;
-            }
+            _state = CircuitState.HalfOpen;
         }
     }
 }

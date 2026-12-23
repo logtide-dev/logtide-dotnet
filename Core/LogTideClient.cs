@@ -14,6 +14,8 @@ public sealed class LogTideClient : ILogTideClient
 {
     private readonly ClientOptions _options;
     private readonly BatchTransport _transport;
+    private string? _hostnameValue;
+    private string HostName => _hostnameValue ??= _options.HostnameOrDefault;
     private readonly SpanManager _spanManager = new();
     private readonly HttpClient _queryHttpClient;
     private readonly bool _ownsHttpClient;
@@ -52,6 +54,7 @@ public sealed class LogTideClient : ILogTideClient
             new LogTideHttpTransport(httpClient),
             new OtlpHttpTransport(httpClient, options),
             options);
+        TrackForExit();
         _queryHttpClient = httpClient;
         _ownsHttpClient = false; // factory manages lifetime
         foreach (var integration in options.Integrations)
@@ -62,11 +65,12 @@ public sealed class LogTideClient : ILogTideClient
     /// Creates a new LogTide client for testing or direct construction.
     /// </summary>
     internal LogTideClient(ClientOptions options, ILogTransport logTransport, ISpanTransport? spanTransport,
-        HttpClient? queryHttpClient = null, bool ownsHttpClient = false)
+        HttpClient? queryHttpClient = null, bool ownsHttpClient = false, TimeProvider? time = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _options.Resolve();
-        _transport = new BatchTransport(logTransport, spanTransport, options);
+        _transport = new BatchTransport(logTransport, spanTransport, options, time);
+        TrackForExit();
         _ownsHttpClient = ownsHttpClient || queryHttpClient == null;
         _queryHttpClient = queryHttpClient ?? new HttpClient { BaseAddress = new Uri(options.ApiUrl.TrimEnd('/')) };
         if (!_queryHttpClient.DefaultRequestHeaders.Contains("X-API-Key") && !string.IsNullOrEmpty(options.ApiKey))
@@ -77,7 +81,24 @@ public sealed class LogTideClient : ILogTideClient
 
     public void Log(LogEntry entry)
     {
-        if (Volatile.Read(ref _disposed) == 1) return;
+        if (entry == null) return;
+        try { Capture(entry); }
+        catch (Exception e)
+        {
+            // capture never breaks the host
+            if (_options.Debug) Console.WriteLine($"[LogTide] Log failed: {e.Message}");
+        }
+    }
+
+    private void Capture(LogEntry entry)
+    {
+        // after close the transport only counts what it is given
+        if (Volatile.Read(ref _disposed) == 1)
+        {
+            _transport.Enqueue(entry);
+            return;
+        }
+        entry.Metadata ??= new();
         var scope = LogTideScope.Current;
         var (activeTraceId, activeSpanId) = ActiveContext(scope);
         if (string.IsNullOrEmpty(entry.TraceId))
@@ -86,6 +107,13 @@ public sealed class LogTideClient : ILogTideClient
             entry.SpanId = activeSpanId ?? scope?.SpanId;
         if (string.IsNullOrEmpty(entry.SessionId))
             entry.SessionId = scope?.SessionId;
+
+        // a copy: the caller's dictionary may be used again, in another request
+        entry.Metadata = new Dictionary<string, object?>(entry.Metadata);
+        if (scope != null) AddScopeData(entry.Metadata, scope);
+
+        entry.Hostname ??= HostName;
+        if (!string.IsNullOrEmpty(entry.Hostname)) entry.Metadata.TryAdd("hostname", entry.Hostname);
 
         if (scope != null)
         {
@@ -138,6 +166,28 @@ public sealed class LogTideClient : ILogTideClient
         return (null, null);
     }
 
+    // 003 §6 and 004 §4: the entry's own user wins, the scope's tags win over the entry's
+    private static void AddScopeData(Dictionary<string, object?> metadata, LogTideScope scope)
+    {
+        if (scope.User is { } user) metadata.TryAdd("user", user);
+
+        var tags = scope.Tags;
+        if (tags.Count == 0) return;
+        var merged = new Dictionary<string, object?>();
+        if (metadata.TryGetValue("tags", out var own) && own != null)
+        {
+            if (own is IEnumerable<KeyValuePair<string, string>> strings)
+                foreach (var pair in strings) merged[pair.Key] = pair.Value;
+            else if (own is IEnumerable<KeyValuePair<string, object?>> objects)
+                foreach (var pair in objects) merged[pair.Key] = pair.Value;
+            else
+                // not labels: the caller's value is kept under another name
+                metadata["user_data_tags"] = own;
+        }
+        foreach (var pair in tags) merged[pair.Key] = pair.Value;
+        metadata["tags"] = merged;
+    }
+
     public void Debug(string service, string message, Dictionary<string, object?>? metadata = null)
         => Log(new LogEntry { Service = service, Level = LogLevel.Debug, Message = message, Metadata = metadata ?? new() });
     public void Info(string service, string message, Dictionary<string, object?>? metadata = null)
@@ -154,6 +204,44 @@ public sealed class LogTideClient : ILogTideClient
         => Log(new LogEntry { Service = service, Level = LogLevel.Critical, Message = message, Metadata = new() { ["exception"] = SerializeException(exception) } });
 
     public Task FlushAsync(CancellationToken cancellationToken = default) => _transport.FlushAsync(cancellationToken);
+
+    internal Task Settled() => _transport.Settled();
+
+    // Clients not disposed yet, to send what they hold when the process ends. Held weakly: this list
+    // keeps none of them alive.
+    private static readonly List<WeakReference<LogTideClient>> Live = new();
+
+    static LogTideClient() => AppDomain.CurrentDomain.ProcessExit += (_, _) => FlushAllAtExit();
+
+    private void TrackForExit()
+    {
+        lock (Live)
+        {
+            Live.RemoveAll(r => !r.TryGetTarget(out var c) || Volatile.Read(ref c._disposed) == 1);
+            Live.Add(new WeakReference<LogTideClient>(this));
+        }
+    }
+
+    internal static void FlushAllAtExit()
+    {
+        LogTideClient[] clients;
+        lock (Live)
+            clients = Live.Select(r => r.TryGetTarget(out var c) ? c : null).OfType<LogTideClient>().ToArray();
+        // one client that cannot reach its server does not use up the others' time
+        Parallel.ForEach(clients, client =>
+        {
+            try
+            {
+                if (Volatile.Read(ref client._disposed) == 1) return;
+                client.CloseAiCalls();
+                client._transport.FlushAtExit();
+            }
+            catch
+            {
+                // the process is ending
+            }
+        });
+    }
 
     public Span StartSpan(string name, string? parentSpanId = null)
         => StartSpan(name, new SpanOptions { ParentSpanId = parentSpanId });
@@ -174,6 +262,8 @@ public sealed class LogTideClient : ILogTideClient
 
     private Span StartSpanCore(string name, SpanOptions options)
     {
+        if (!options.Activate) return StartDetachedSpan(name, options);
+
         var scope = LogTideScope.Current;
         var ownsScope = false;
         if (scope == null || (options.TraceId != null && options.TraceId != scope.TraceId))
@@ -218,14 +308,38 @@ public sealed class LogTideClient : ILogTideClient
         span.OwnsScope = ownsScope;
         span.Previous = previous;
         span.PreviousSpanId = previous == null ? scope.SpanId : null;
+        Decorate(span, options);
+
+        scope.SetActive(span);
+        return span;
+    }
+
+    private Span StartDetachedSpan(string name, SpanOptions options)
+    {
+        var traceId = options.TraceId ?? W3CTraceContext.GenerateTraceId();
+        var traceState = options.TraceState;
+        var sampled = options.Sampled ?? true;
+        if (options.Sampled == null && options.ParentSpanId == null)
+        {
+            sampled = TraceSampling.ShouldSample(traceId, _options.TracesSampleRate, out var th);
+            traceState ??= th;
+        }
+
+        var span = _spanManager.StartSpan(name, traceId, options.ParentSpanId);
+        span.Kind = options.Kind;
+        span.Sampled = sampled;
+        span.TraceState = traceState;
+        Decorate(span, options);
+        return span;
+    }
+
+    private static void Decorate(Span span, SpanOptions options)
+    {
         if (options.Attributes != null)
             foreach (var kv in options.Attributes) span.SetAttribute(kv.Key, kv.Value);
         if (options.Links != null)
             foreach (var link in options.Links)
                 if (link != null) span.AddLink(link.TraceId, link.SpanId, link.Attributes);
-
-        scope.SetActive(span);
-        return span;
     }
 
     public void FinishSpan(Span span, SpanStatus status = SpanStatus.Ok)
@@ -290,7 +404,7 @@ public sealed class LogTideClient : ILogTideClient
         queryParams.Add($"limit={options.Limit}");
         queryParams.Add($"offset={options.Offset}");
 
-        var url = $"/api/v1/logs?{string.Join("&", queryParams)}";
+        var url = HttpSender.Endpoint(_queryHttpClient, "/api/v1/logs") + $"?{string.Join("&", queryParams)}";
         using var response = await _queryHttpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
 
         if (!response.IsSuccessStatusCode)
@@ -306,7 +420,7 @@ public sealed class LogTideClient : ILogTideClient
 
     public async Task<List<LogEntry>> GetByTraceIdAsync(string traceId, CancellationToken cancellationToken = default)
     {
-        var url = $"/api/v1/logs/trace/{Uri.EscapeDataString(traceId)}";
+        var url = HttpSender.Endpoint(_queryHttpClient, $"/api/v1/logs/trace/{Uri.EscapeDataString(traceId)}");
         using var response = await _queryHttpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
 
         if (!response.IsSuccessStatusCode)
@@ -334,7 +448,7 @@ public sealed class LogTideClient : ILogTideClient
         if (!string.IsNullOrEmpty(options.Service))
             queryParams.Add($"service={Uri.EscapeDataString(options.Service)}");
 
-        var url = $"/api/v1/logs/aggregated?{string.Join("&", queryParams)}";
+        var url = HttpSender.Endpoint(_queryHttpClient, "/api/v1/logs/aggregated") + $"?{string.Join("&", queryParams)}";
         using var response = await _queryHttpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
 
         if (!response.IsSuccessStatusCode)
@@ -394,6 +508,7 @@ public sealed class LogTideClient : ILogTideClient
         catch { return frames; }
         if (stackFrames == null) return frames;
 
+        // innermost first, as the runtime lists them and the server reads them: the throwing line leads
         foreach (var frame in stackFrames.Take(MaxStackFrames))
         {
             var method = frame.GetMethod();
@@ -414,9 +529,17 @@ public sealed class LogTideClient : ILogTideClient
         return frames;
     }
 
+    // calls to models that are still open are sent with what they have
+    private void CloseAiCalls()
+    {
+        try { AI.AiCall.CloseOpen(_spanManager.Owns); }
+        catch { /* telemetry never breaks the host */ }
+    }
+
     public void Dispose()
     {
         if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0) return;
+        CloseAiCalls();
         foreach (var i in _options.Integrations) i.Teardown();
         _transport.Dispose();
         if (_ownsHttpClient) _queryHttpClient.Dispose();
@@ -425,6 +548,7 @@ public sealed class LogTideClient : ILogTideClient
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0) return;
+        CloseAiCalls();
         foreach (var i in _options.Integrations) i.Teardown();
         await _transport.DisposeAsync().ConfigureAwait(false);
         if (_ownsHttpClient) _queryHttpClient.Dispose();

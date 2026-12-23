@@ -13,6 +13,8 @@ internal sealed class SpanManager
         return span;
     }
 
+    public bool Owns(Span span) => _spans.TryGetValue(span.SpanId, out var mine) && ReferenceEquals(mine, span);
+
     public bool TryFinishSpan(string spanId, SpanStatus status, out Span? span)
     {
         if (_spans.TryRemove(spanId, out span))

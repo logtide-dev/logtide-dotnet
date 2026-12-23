@@ -48,6 +48,9 @@ jobs:
       - name: Run OpenTelemetry tests
         run: dotnet test tests/LogTide.SDK.OpenTelemetry.Tests/LogTide.SDK.OpenTelemetry.Tests.csproj --no-build --configuration Release --verbosity normal
 
+      - name: Run AI tests
+        run: dotnet test tests/LogTide.SDK.AI.Tests/LogTide.SDK.AI.Tests.csproj --no-build --configuration Release --verbosity normal
+
       - name: Pack LogTide.SDK
         run: dotnet pack LogTide.SDK.csproj --no-build --configuration Release -p:PackageVersion=${{ steps.version.outputs.VERSION }} --output ./nupkgs
 
@@ -56,6 +59,15 @@ jobs:
 
       - name: Pack LogTide.SDK.OpenTelemetry
         run: dotnet pack OpenTelemetry/LogTide.SDK.OpenTelemetry.csproj --no-build --configuration Release -p:PackageVersion=${{ steps.version.outputs.VERSION }} --output ./nupkgs
+
+      - name: Pack LogTide.SDK.OpenAI
+        run: dotnet pack OpenAI/LogTide.SDK.OpenAI.csproj --no-build --configuration Release -p:PackageVersion=${{ steps.version.outputs.VERSION }} --output ./nupkgs
+
+      - name: Pack LogTide.SDK.Anthropic
+        run: dotnet pack Anthropic/LogTide.SDK.Anthropic.csproj --no-build --configuration Release -p:PackageVersion=${{ steps.version.outputs.VERSION }} --output ./nupkgs
+
+      - name: Pack LogTide.SDK.Extensions.AI
+        run: dotnet pack ExtensionsAI/LogTide.SDK.Extensions.AI.csproj --no-build --configuration Release -p:PackageVersion=${{ steps.version.outputs.VERSION }} --output ./nupkgs
 
       # trusted publishing: nuget.org trades the github oidc token for a key that lasts one hour
       - name: NuGet login

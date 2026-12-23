@@ -69,7 +69,7 @@ public class OtlpHttpTransportTests
     {
         var span = NewSpan();
         span.Finish();
-        var root = await Send(new ClientOptions { ServiceName = "svc" }, span);
+        var root = await Send(new ClientOptions { ServiceName = "svc", Hostname = "" }, span);
         var res = root.GetProperty("resourceSpans")[0].GetProperty("resource").GetProperty("attributes");
         Assert.Single(res.EnumerateArray());
     }

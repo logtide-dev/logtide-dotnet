@@ -15,6 +15,8 @@ public static class LogTideExtensions
         this IServiceCollection services,
         ClientOptions options)
     {
+        // a DSN gives the address the HttpClient below is configured with
+        options.Resolve();
         services.AddHttpClient("LogTide", client =>
         {
             client.BaseAddress = new Uri(options.ApiUrl.TrimEnd('/'));

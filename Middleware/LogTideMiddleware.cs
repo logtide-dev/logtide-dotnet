@@ -164,9 +164,28 @@ public class LogTideMiddleware
             if (span != null)
             {
                 Safe(() => NameFromRoute(context, span));
+                Safe(() => CopyScope(scope, span));
                 _client.FinishSpan(span, spanStatus);
             }
         }
+    }
+
+    // 005 §3: the request's user and tags on its span, never over what the span already has
+    private static void CopyScope(LogTideScope scope, Span span)
+    {
+        void Add(string key, object? value)
+        {
+            var text = Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture);
+            if (!string.IsNullOrEmpty(text)) span.Attributes.TryAdd(key, text);
+        }
+
+        if (scope.User is { } user)
+        {
+            Add("enduser.id", user.GetValueOrDefault("id"));
+            Add("user.email", user.GetValueOrDefault("email"));
+            Add("user.name", user.GetValueOrDefault("username"));
+        }
+        foreach (var tag in scope.Tags) Add(tag.Key, tag.Value);
     }
 
     private bool ShouldSkip(HttpContext context)

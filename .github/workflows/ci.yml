@@ -36,6 +36,9 @@ jobs:
       - name: Run OpenTelemetry tests
         run: dotnet test tests/LogTide.SDK.OpenTelemetry.Tests/LogTide.SDK.OpenTelemetry.Tests.csproj --no-build --configuration Release --verbosity normal
 
+      - name: Run AI tests
+        run: dotnet test tests/LogTide.SDK.AI.Tests/LogTide.SDK.AI.Tests.csproj --no-build --configuration Release --verbosity normal
+
   vulnerability-check:
     runs-on: ubuntu-latest
     steps:

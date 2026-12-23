@@ -25,6 +25,7 @@
 - **W3C traceparent** distributed tracing
 - **Span tracking** with strict OTLP/JSON export
 - **OpenTelemetry preset** (`LogTide.SDK.OpenTelemetry`)
+- **AI calls** as spans: conversations, tokens and errors (`LogTide.SDK.OpenAI`, `LogTide.SDK.Anthropic`, `LogTide.SDK.Extensions.AI`)
 - **AsyncLocal scope** for ambient trace context
 - **Breadcrumbs** for event tracking within a scope
 - **Composable transport layer** (LogTide HTTP, OTLP)
@@ -57,6 +58,14 @@ For Serilog integration:
 
 ```bash
 dotnet add package LogTide.SDK.Serilog
+```
+
+To record calls to language models, add the package of the client you use:
+
+```bash
+dotnet add package LogTide.SDK.OpenAI
+dotnet add package LogTide.SDK.Anthropic
+dotnet add package LogTide.SDK.Extensions.AI
 ```
 
 ## Quick Start
@@ -194,6 +203,98 @@ The preset exports OTLP over HTTP to `/v1/otlp/traces` with `X-API-Key`, registe
 
 ---
 
+## AI Calls
+
+Calls to language models are recorded as spans, so LogTide shows them as conversations with tokens and errors. The core package depends on no AI client: each client has its own package.
+
+```csharp
+using System.ClientModel;
+using Anthropic;
+using LogTide.SDK.AI;
+using LogTide.SDK.Anthropic;
+using LogTide.SDK.OpenAI;
+
+var openai = new LogTideOpenAIClient(logtide, new ApiKeyCredential(openAiKey));
+var chat = openai.GetChatClient("gpt-4o");
+
+var anthropic = new AnthropicClient().WithLogTide(logtide);
+
+await LogTideAi.WithConversation(ticketId, async () =>
+{
+    await foreach (var update in chat.CompleteChatStreamingAsync(question))
+        Console.Write(update.ContentUpdate.Count > 0 ? update.ContentUpdate[0].Text : "");
+});
+```
+
+The wrapped client returns the same results, errors and streams. With a null LogTide client it records nothing. A client's own spans are turned off on the wrapped copy, so a call is not counted twice (`keepClientTelemetry: true` keeps them).
+
+| Client | How | Recorded |
+|--------|-----|----------|
+| [OpenAI](OpenAI/README.md) | `LogTideOpenAIClient`, `LogTideChatClient`, or `options.AddLogTide(logtide)` | chat completions, responses, embeddings |
+| [Anthropic](Anthropic/README.md) | `client.WithLogTide(logtide)` | messages and beta messages, tool runners, message threads |
+| [Microsoft.Extensions.AI](ExtensionsAI/README.md) | `chatClient.WithLogTide(logtide)` | any `IChatClient` |
+
+### Content and options
+
+```csharp
+var ai = new AiOptions
+{
+    CaptureContent = false,   // default: no prompts, answers, tool data or error messages
+    ConversationId = "abc",   // for every call of this client; WithConversation wins over it
+    Provider = "groq",        // for OpenAI or Anthropic compatible providers
+    Scope = null,             // make the calls children of this scope's span
+};
+```
+
+With content off, a failed call records the error type and the HTTP status, never the provider's message, which can quote the prompt. With `CaptureContent = true` messages and system instructions are recorded in the OpenTelemetry GenAI shape. Images, audio and documents are replaced by their type and size and links to them are left out, also inside tool results. Each attribute is kept under 10 240 characters: the oldest messages are dropped first, then long strings are shortened.
+
+`gen_ai.usage.input_tokens` is always all input tokens, cached ones included, also for Anthropic, which counts them apart. Values the provider does not send are left out.
+
+A call is a child of the active span: a `LogTideScope` span or a recorded `Activity`. Otherwise it starts its own trace. A stream sends its request later, and keeps the conversation and parent span of the call that made it. An abandoned or cancelled stream is not an error. A call still open when the LogTide client is disposed, or when the process ends, is sent with what it had received. Past 1000 open calls the oldest is dropped. Embedding input is never recorded, not even through an error message.
+
+### Other providers and tools
+
+```csharp
+using var call = logtide.StartAiCall(new AiCallInfo { Provider = "mistral", Model = "mistral-large-latest" });
+try
+{
+    var answer = await AskMistral(question);
+    call.RecordResponse(new AiResponse { Model = answer.Model, Id = answer.Id, FinishReasons = ["stop"] });
+    call.RecordUsage(new AiUsage { InputTokens = answer.PromptTokens, OutputTokens = answer.CompletionTokens });
+}
+catch (Exception e)
+{
+    call.RecordError(e);
+    throw;
+}
+
+// a tool your code runs for the model
+using var tool = logtide.StartAiCall(new AiCallInfo { Operation = "execute_tool", ToolName = "get_order", ToolArguments = args });
+tool.RecordResponse(new AiResponse { ToolResult = await GetOrder(args) });
+```
+
+`InputTokens` must include cached tokens. Tool arguments and results are recorded only with `CaptureContent = true`.
+
+---
+
+## User and Tags
+
+```csharp
+using var scope = LogTideScope.Create();       // the middleware makes one per request
+scope.SetUser("u-123", username: "alice");     // LogTideScope.Current?.SetUser(...) inside a request
+scope.SetTag("tenant", "acme");
+
+client.Info("api", "Order placed");            // metadata.user and metadata.tags
+scope.RemoveTag("tenant");
+scope.SetUser(null);                           // clears the user
+```
+
+Each log takes a copy when it is written. A scope created inside another starts with its user and tags and changes only its own. A `user` in the entry's own metadata wins over the scope's; a scope tag wins over an entry tag with the same name. The middleware also puts them on the request span (`enduser.id`, `user.email`, `user.name`, one attribute per tag). Nothing about the user is collected unless you set it.
+
+Integers beyond 2^53 and `BigInteger` values are sent as strings, tuples as arrays. A metadata field over 10 KiB is shortened and the entry marked `_truncated`.
+
+---
+
 ## Breadcrumbs
 
 ```csharp
@@ -259,17 +360,32 @@ Log.Logger = new LoggerConfiguration()
 | `ServiceName` | `string` | `"app"` | Service name for tracing |
 | `BatchSize` | `int` | `100` | Logs to batch before sending |
 | `FlushIntervalMs` | `int` | `5000` | Auto-flush interval in ms |
-| `MaxBufferSize` | `int` | `10000` | Max buffer size (drop policy) |
-| `MaxRetries` | `int` | `3` | Retry attempts on failure |
-| `RetryDelayMs` | `int` | `1000` | Initial retry delay (exponential backoff) |
-| `CircuitBreakerThreshold` | `int` | `5` | Failures before opening circuit |
-| `CircuitBreakerResetMs` | `int` | `30000` | Time before retrying after circuit opens |
+| `MaxBufferSize` | `int` | `20000` | Most logs, and most spans, kept while they cannot be sent |
+| `MaxBufferBytes` | `int` | `16 MiB` | The same limit in bytes |
+| `MaxBatchBytes` | `int` | `5 MiB` | Most bytes in one request |
+| `MaxRetries` | `int` | `30` | Times a batch is sent again before it is dropped |
+| `RetryDelayMs` | `int` | `1000` | Initial retry delay (doubles up to 10 s) |
+| `CircuitBreakerThreshold` | `int` | `5` | Failures before opening circuit, `0` disables it |
+| `CircuitBreakerResetMs` | `int` | `10000` | Time before retrying after circuit opens |
+| `FlushTimeoutMs` | `int` | `10000` | Longest wait of a flush, a dispose and the end of the process |
+| `HttpTimeoutSeconds` | `int` | `30` | Timeout of one request |
 | `TracesSampleRate` | `double` | `1.0` | Fraction of traces kept, decided once at the root |
 | `Environment` | `string?` | `null` | `deployment.environment` on spans |
 | `Release` | `string?` | `null` | `service.version` on spans |
+| `Hostname` | `string?` | machine name | `hostname` on logs, `host.name` on spans; `""` sends none |
 | `Integrations` | `List<IIntegration>` | `[]` | Integrations to register |
 | `GlobalMetadata` | `Dictionary` | `{}` | Metadata added to all logs |
 | `Debug` | `bool` | `false` | Enable debug logging to console |
+
+---
+
+## Delivery
+
+Logs and spans are buffered apart and sent oldest first, one request at a time, at most 1000 entries each. While the server cannot be reached (network errors, timeouts, `408`, `429`, `5xx`) they are kept and sent again, honouring `Retry-After`; an open circuit breaker only pauses sending. A `400` or `413` splits the batch so that only the refused entry is lost; when two batches in a row are refused to the last entry, the next ones are sent once and dropped whole until the server accepts one. Other `4xx` answers drop the batch. When the buffer is full the oldest entries are dropped: logging never throws and never blocks. `GetMetrics()` counts what was sent and dropped.
+
+Dispose the client to send what is left (the host does it for a client registered with `AddLogTide`). If the process ends without it, the SDK tries once more, waiting at most `FlushTimeoutMs`. Nothing is sent after a crash or a kill.
+
+A path in the DSN or API URL is kept as the prefix of every endpoint.
 
 ---
 

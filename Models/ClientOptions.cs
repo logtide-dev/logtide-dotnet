@@ -28,6 +28,22 @@ public class ClientOptions
     public string ServiceName { get; set; } = "app";
 
     /// <summary>
+    /// The host name sent with logs (<c>hostname</c>) and spans (<c>host.name</c>). Null, the default,
+    /// takes the machine's name; an empty string sends none.
+    /// </summary>
+    public string? Hostname { get; set; }
+
+    internal string HostnameOrDefault
+    {
+        get
+        {
+            if (Hostname != null) return Hostname;
+            try { return System.Environment.MachineName; }
+            catch (InvalidOperationException) { return ""; }
+        }
+    }
+
+    /// <summary>
     /// Sample rate for traces (0.0 to 1.0), applied once per trace at its root. Children and requests
     /// carrying a traceparent follow the parent decision. Default: 1.0.
     /// </summary>
@@ -59,14 +75,31 @@ public class ClientOptions
     public int FlushIntervalMs { get; set; } = 5000;
 
     /// <summary>
-    /// Maximum logs in buffer (prevents memory leak). Default: 10000.
+    /// Most logs, and most spans, kept while they cannot be sent; past it the oldest are dropped.
+    /// Default: 20000.
     /// </summary>
-    public int MaxBufferSize { get; set; } = 10000;
+    public int MaxBufferSize { get; set; } = 20000;
 
     /// <summary>
-    /// Maximum retry attempts on failure. Default: 3.
+    /// The same limit in bytes of serialised entries. Default: 16 MiB.
     /// </summary>
-    public int MaxRetries { get; set; } = 3;
+    public int MaxBufferBytes { get; set; } = 16 * 1024 * 1024;
+
+    /// <summary>
+    /// Most bytes in one request. Default: 5 MiB.
+    /// </summary>
+    public int MaxBatchBytes { get; set; } = 5 * 1024 * 1024;
+
+    /// <summary>
+    /// How long a flush, and so a dispose or the end of the process, waits at most. Default: 10000ms.
+    /// </summary>
+    public int FlushTimeoutMs { get; set; } = 10000;
+
+    /// <summary>
+    /// Times a batch is sent again after a failure before it is dropped. Default: 30, about five
+    /// minutes of outage.
+    /// </summary>
+    public int MaxRetries { get; set; } = 30;
 
     /// <summary>
     /// Initial retry delay in milliseconds (uses exponential backoff). Default: 1000ms.
@@ -79,9 +112,9 @@ public class ClientOptions
     public int CircuitBreakerThreshold { get; set; } = 5;
 
     /// <summary>
-    /// Time in milliseconds before retrying after circuit opens. Default: 30000ms.
+    /// Time in milliseconds before retrying after circuit opens. Default: 10000ms.
     /// </summary>
-    public int CircuitBreakerResetMs { get; set; } = 30000;
+    public int CircuitBreakerResetMs { get; set; } = 10000;
 
     /// <summary>
     /// Whether to track internal metrics. Default: true.
@@ -127,7 +160,8 @@ public class ClientOptions
         var uri = new Uri(dsn);
         return new ClientOptions
         {
-            ApiUrl = $"{uri.Scheme}://{uri.Host}{(uri.IsDefaultPort ? "" : $":{uri.Port}")}",
+            // a path is the prefix of an instance behind a reverse proxy
+            ApiUrl = $"{uri.Scheme}://{uri.Host}{(uri.IsDefaultPort ? "" : $":{uri.Port}")}{uri.AbsolutePath.TrimEnd('/')}",
             ApiKey = uri.UserInfo
         };
     }

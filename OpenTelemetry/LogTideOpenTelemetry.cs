@@ -63,6 +63,9 @@ public static class LogTideOpenTelemetry
             .AddService(options.ServiceName, serviceVersion: string.IsNullOrEmpty(options.Release) ? null : options.Release);
         if (!string.IsNullOrEmpty(options.Environment))
             resource.AddAttributes(new[] { new KeyValuePair<string, object>("deployment.environment", options.Environment) });
+        var hostname = options.Hostname ?? System.Environment.MachineName;
+        if (!string.IsNullOrEmpty(hostname))
+            resource.AddAttributes(new[] { new KeyValuePair<string, object>("host.name", hostname) });
 
         builder.SetResourceBuilder(resource);
         builder.SetSampler(new LogTideSampler(options.TracesSampleRate));
@@ -82,7 +85,7 @@ public static class LogTideOpenTelemetry
 
         builder.AddOtlpExporter(o =>
         {
-            o.Endpoint = new Uri(apiUrl.TrimEnd('/') + "/v1/otlp/traces");
+            o.Endpoint = TracesEndpoint(apiUrl);
             o.Protocol = OtlpExportProtocol.HttpProtobuf;
             o.Headers = "X-API-Key=" + apiKey;
         });
@@ -109,6 +112,15 @@ public static class LogTideOpenTelemetry
         configure(options);
         services.AddOpenTelemetry().WithTracing(b => b.AddLogTide(options));
         return services;
+    }
+
+    // a path on the address is kept; the ingestion path, if given with it, is not part of it
+    private static Uri TracesEndpoint(string apiUrl)
+    {
+        const string ingest = "/api/v1/ingest";
+        var root = apiUrl.TrimEnd('/');
+        if (root.EndsWith(ingest, StringComparison.OrdinalIgnoreCase)) root = root[..^ingest.Length];
+        return new Uri(root + "/v1/otlp/traces");
     }
 
     private static (string ApiUrl, string ApiKey) Resolve(LogTideOpenTelemetryOptions options)
